@@ -22,7 +22,7 @@ container starts, from a git ref or a checksummed archive.
                                #   cf-blender-5.2.5-vast-cuda-mini-render
     ./build.sh --sizes         # also print the size of each layer
     ./build.sh --base IMAGE    # another base image (add --build-arg VENV_PYTHON=... if its venv differs)
-    ./tests/run.sh             # container tests, no GPU needed (28 checks)
+    ./tests/run.sh             # container tests, no GPU needed (30 checks)
 
 build.sh never pushes. Publishing is `publish.sh`'s job, run by CI (below).
 
@@ -115,6 +115,7 @@ unpacking. Private images: `REGISTRY_USER` / `REGISTRY_TOKEN` (never printed).
 | `SERVICE_CMD` | shell command run in the project directory with the venv active |
 | `SERVICE_PORT` | the port the service listens on (reported in the status file; `/health` is the service's job) |
 | `CFB_STATUS_PORT` | optional: serve `/status.json` on this port during start-up |
+| `CFB_MINIMAL_SERVICES=1` | Vast boot without its UI/sync services (caddy, instance_portal, jupyter, syncthing, tensorboard, tunnel_manager, pyworker): their supervisor conf files are set aside before supervisord starts, and the boot gets `--no-force-jupyter --no-update-portal`. Kept: SSH, cron, cfb-service, `PROVISIONING_SCRIPT`, `CONTAINER_ID`/`CONTAINER_API_KEY`. Default off; turning it off again restores them. Measured in emulation with a portal configured: 39 → 11 processes, ~900 → ~60 MB anonymous memory |
 | `CFB_STANDALONE=1` | skip Vast's boot (no SSH/portal), run the service as the main process |
 
 **Deliberate deviation from "leave the base's boot as is":** the image's ENTRYPOINT is

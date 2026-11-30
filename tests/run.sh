@@ -63,6 +63,21 @@ docker exec "$c" grep -q CODE_TOKEN /etc/environment && bad "CODE_TOKEN in /etc/
 no_token_in "$c" && ok "token not on disk or in logs (vast boot)" || bad "TOKEN FOUND (vast boot)"
 docker rm -f "$c" >/dev/null
 
+echo "== CFB_MINIMAL_SERVICES=1: Vast boot without its UI/sync services"
+c=cfb-test-min-$$
+PC='localhost:1111:11111:/:Instance Portal|localhost:8080:18080:/:Jupyter|localhost:8384:18384:/:Syncthing|localhost:6006:16006:/:Tensorboard'
+docker run -d --platform linux/amd64 --name "$c" -e CFB_MINIMAL_SERVICES=1 -e PORTAL_CONFIG="$PC" -e VAST_TCP_PORT_8080=8080 \
+    -e SERVICE_CMD='sleep infinity' "$IMG" >/dev/null
+for _ in $(seq 1 60); do
+    docker exec "$c" grep -q '"state":"running"' /var/lib/cfb/status.json 2>/dev/null && break; sleep 2
+done
+sleep 10
+progs=$(docker exec "$c" bash -c "supervisorctl status | awk '{print \$1}' | sort | tr '\n' ' '")
+[[ "$progs" == "cfb-service cron " ]] && ok "minimal: supervisor runs only cfb-service and cron" || bad "minimal: programs '$progs'"
+docker exec "$c" bash -c 'source /opt/cfb/lib/cfb-lib.sh; cfb_minimal_services 0; ls /etc/supervisor/conf.d' | grep -q '^jupyter.conf$' \
+    && ok "minimal off again restores the services' conf files" || bad "minimal restore"
+docker rm -f "$c" >/dev/null
+
 echo "== the install step (pip/uv, which runs the project's build hooks) does not see the token"
 d=$(mktemp -d)
 cat >"$d/uv" <<'SH'

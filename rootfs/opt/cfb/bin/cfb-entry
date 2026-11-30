@@ -5,6 +5,7 @@
 #                                       or the base image has no Vast boot)
 #   docker run IMAGE cfb-selftest   -> run that command instead (any command works)
 #   docker run IMAGE --flag ...     -> "$CFB_DEFAULT_CMD --flag ..." (render target: cfb-render)
+#   CFB_MINIMAL_SERVICES=1          -> Vast boot without its UI/sync services (see cfb-lib.sh)
 set -uo pipefail
 set +x
 source /opt/cfb/lib/cfb-lib.sh
@@ -68,7 +69,9 @@ fi
 if [[ "${CFB_STANDALONE:-0}" != 1 && -x /opt/instance-tools/bin/entrypoint.sh ]]; then
     # Vast boot: SSH, portal, supervisor; supervisor runs cfb-run (conf.d/cfb-service.conf).
     # After a failed prepare the instance still boots so it can be inspected; cfb-run won't start.
-    exec /opt/instance-tools/bin/entrypoint.sh
+    boot_args=()
+    cfb_minimal_services "${CFB_MINIMAL_SERVICES:-0}" && boot_args=(--no-force-jupyter --no-update-portal)
+    exec /opt/instance-tools/bin/entrypoint.sh "${boot_args[@]}"
 fi
 [[ $prepare_rc -eq 0 ]] || exit "$prepare_rc"
 exec /opt/cfb/bin/cfb-run
