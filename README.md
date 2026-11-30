@@ -59,7 +59,18 @@ push to `main` or a manual run with `publish=true`):
 
 `publish.sh` pushes to GHCR and reads the digest. If Docker Hub is configured, it then runs
 `skopeo copy --all --preserve-digests` to copy that digest there. It re-reads every tag on every registry
-used and fails unless all show the same digest. The digests go to the job summary and a `digests`
+used and fails unless all show the same digest. **Tags are stable: a commit is built and published once.** Each run first checks whether
+`sha-<commit>` is already on GHCR (`publish.sh --check-published`):
+
+| State | What the run does |
+|---|---|
+| not published | build, test, push (`publish.sh`) |
+| published | skip build and tests; copy the existing digest, e.g. to Docker Hub (`--from-existing`); no tag moves |
+| manual run with `rebuild=true` | build, test, push, and move `sha-<commit>` to the new digest (`--rebuild`) |
+| only some images published | fail; re-run with `rebuild=true` |
+
+The dated tag `blender-<version>-<YYYYMMDD>` follows the newest build of its day; a copy only creates it, never moves it.
+The digests go to the job summary and a `digests`
 artifact (`digests.json`; `"dockerhub": null` when skipped). Pull by digest downstream.
 
 | Registry | Kind | Name | |
