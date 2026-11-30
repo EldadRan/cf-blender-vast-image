@@ -1,0 +1,200 @@
+#!/usr/bin/env python3
+"""cfb-pull-time: time pulling one image from a registry, to compare GHCR and Docker Hub on one host.
+
+  cfb-pull-time ghcr.io/OWNER/REPO@sha256:...          # download all layers, no Docker needed
+  cfb-pull-time docker.io/OWNER/REPO@sha256:...        # (works inside a Vast container too)
+  cfb-pull-time --docker ghcr.io/OWNER/REPO@sha256:... # real "docker pull" (needs a daemon; removes
+                                                        # the local copy first so the pull is cold)
+  cfb-pull-time --registry ghcr --namespace OWNER --digest sha256:... [--repo NAME]
+
+Registry mode talks to the registry API: resolves the linux/amd64 manifest, downloads every layer
+blob (3 at a time, like dockerd), checks each blob's sha256 and discards it. It measures download
+only (no decompression or unpacking). A tag instead of a digest works too; the digest it resolved
+to is printed. Public images need no login; for private ones set REGISTRY_USER / REGISTRY_TOKEN
+(never printed). Output: one line per layer, a summary, and a JSON line "CFB_PULL {...}".
+"""
+import argparse
+import base64
+import concurrent.futures
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+DEFAULT_REPO = "cf-blender-5.2.5-vast-cuda-mini"
+REGISTRIES = {"ghcr": "ghcr.io", "dockerhub": "docker.io"}
+ACCEPT = ", ".join([
+    "application/vnd.oci.image.index.v1+json",
+    "application/vnd.docker.distribution.manifest.list.v2+json",
+    "application/vnd.oci.image.manifest.v1+json",
+    "application/vnd.docker.distribution.manifest.v2+json",
+])
+
+
+def parse_args():
+    p = argparse.ArgumentParser(prog="cfb-pull-time", description=__doc__.split("\n")[0])
+    p.add_argument("ref", nargs="?", help="REGISTRY/NAMESPACE/REPO@sha256:... (or :tag)")
+    p.add_argument("--registry", choices=sorted(REGISTRIES), help="with --namespace and --digest")
+    p.add_argument("--namespace")
+    p.add_argument("--repo", default=DEFAULT_REPO)
+    p.add_argument("--digest")
+    p.add_argument("--docker", action="store_true", help="time a real docker pull instead")
+    p.add_argument("--parallel", type=int, default=3)
+    a = p.parse_args()
+    if not a.ref:
+        if not (a.registry and a.namespace and a.digest):
+            p.error("give REF, or --registry, --namespace and --digest")
+        a.ref = f"{REGISTRIES[a.registry]}/{a.namespace}/{a.repo}@{a.digest}"
+    return a
+
+
+def split_ref(ref):
+    """REGISTRY/PATH[@sha256:...|:tag] -> (host, api host, repo path, digest or tag)."""
+    host, sep, rest = ref.partition("/")
+    if not sep or "." not in host and not host.startswith("localhost"):
+        sys.exit(f"cfb-pull-time: {ref!r} needs a registry host (ghcr.io/... or docker.io/...)")
+    if "@" in rest:
+        repo, _, ver = rest.partition("@")
+        if not re.fullmatch(r"sha256:[0-9a-f]{64}", ver):
+            sys.exit(f"cfb-pull-time: bad digest {ver!r}")
+    else:
+        head, _, last = rest.rpartition("/")
+        name, _, tag = last.partition(":")
+        repo, ver = (head + "/" if head else "") + name, tag or "latest"
+    if host in ("docker.io", "index.docker.io") and "/" not in repo:
+        repo = "library/" + repo
+    api = "registry-1.docker.io" if host in ("docker.io", "index.docker.io") else host
+    return host, api, repo, ver
+
+
+class NoAuthOnRedirect(urllib.request.HTTPRedirectHandler):
+    """Blob downloads redirect to a CDN; the registry token must not follow to another host."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None and urllib.parse.urlparse(newurl).netloc != urllib.parse.urlparse(req.full_url).netloc:
+            new.headers.pop("Authorization", None)
+            new.unredirected_hdrs.pop("Authorization", None)
+        return new
+
+
+OPENER = urllib.request.build_opener(NoAuthOnRedirect())
+
+
+def get_token(api, repo):
+    try:
+        OPENER.open(urllib.request.Request(f"https://{api}/v2/"), timeout=30)
+        return None  # no auth needed
+    except urllib.error.HTTPError as e:
+        if e.code != 401:
+            raise
+        challenge = e.headers.get("WWW-Authenticate", "")
+    fields = dict(re.findall(r'(\w+)="([^"]*)"', challenge))
+    if not challenge.lower().startswith("bearer") or "realm" not in fields:
+        sys.exit(f"cfb-pull-time: unsupported auth challenge from {api}")
+    q = {"scope": f"repository:{repo}:pull"}
+    if "service" in fields:
+        q["service"] = fields["service"]
+    req = urllib.request.Request(fields["realm"] + "?" + urllib.parse.urlencode(q))
+    user, secret = os.environ.get("REGISTRY_USER"), os.environ.get("REGISTRY_TOKEN")
+    if user and secret:
+        req.add_header("Authorization", "Basic " + base64.b64encode(f"{user}:{secret}".encode()).decode())
+    with OPENER.open(req, timeout=30) as r:
+        body = json.load(r)
+    return body.get("token") or body.get("access_token")
+
+
+def fetch(api, path, token, accept=None):
+    req = urllib.request.Request(f"https://{api}{path}")
+    if token:
+        req.add_header("Authorization", f"Bearer {token}")
+    if accept:
+        req.add_header("Accept", accept)
+    return OPENER.open(req, timeout=60)
+
+
+def manifest(api, repo, ref, token):
+    with fetch(api, f"/v2/{repo}/manifests/{ref}", token, ACCEPT) as r:
+        raw = r.read()
+    digest = "sha256:" + hashlib.sha256(raw).hexdigest()
+    if ref.startswith("sha256:") and digest != ref:
+        sys.exit(f"cfb-pull-time: manifest digest mismatch: asked {ref}, got {digest}")
+    return digest, json.loads(raw)
+
+
+def download(api, repo, layer, token):
+    t0 = time.perf_counter()
+    h, n = hashlib.sha256(), 0
+    with fetch(api, f"/v2/{repo}/blobs/{layer['digest']}", token) as r:
+        while chunk := r.read(1 << 20):
+            h.update(chunk)
+            n += len(chunk)
+    if "sha256:" + h.hexdigest() != layer["digest"]:
+        raise RuntimeError(f"blob {layer['digest']} failed its sha256 check")
+    return layer["digest"], n, time.perf_counter() - t0
+
+
+def registry_pull(ref, parallel):
+    host, api, repo, wanted = split_ref(ref)
+    t_start = time.perf_counter()
+    token = get_token(api, repo)
+    top_digest, top = manifest(api, repo, wanted, token)
+    if "manifests" in top:  # index: pick linux/amd64, skip attestations
+        picks = [m for m in top["manifests"]
+                 if m.get("platform", {}).get("os") == "linux" and m.get("platform", {}).get("architecture") == "amd64"]
+        if not picks:
+            sys.exit("cfb-pull-time: no linux/amd64 image in the index")
+        _, img = manifest(api, repo, picks[0]["digest"], token)
+    else:
+        img = top
+    layers = img["layers"]
+    t_manifest = time.perf_counter() - t_start
+    print(f"[cfb-pull-time] {host}/{repo}@{top_digest}: {len(layers)} layers, "
+          f"{sum(l['size'] for l in layers) / 1e9:.2f} GB compressed", flush=True)
+    t_dl = time.perf_counter()
+    total = 0
+    with concurrent.futures.ThreadPoolExecutor(max_workers=parallel) as pool:
+        for d, n, s in pool.map(lambda l: download(api, repo, l, token), sorted(layers, key=lambda l: -l["size"])):
+            total += n
+            print(f"  {d[7:19]}  {n / 1e6:9.1f} MB  {s:7.1f} s  {n / 1e6 / max(s, 1e-6):7.1f} MB/s", flush=True)
+    secs = time.perf_counter() - t_dl
+    return {"mode": "registry-download", "registry": host, "ref": f"{host}/{repo}@{top_digest}",
+            "layers": len(layers), "bytes": total, "manifest_s": round(t_manifest, 2),
+            "download_s": round(secs, 2), "total_s": round(time.perf_counter() - t_start, 2),
+            "mb_per_s": round(total / 1e6 / max(secs, 1e-6), 1)}
+
+
+def docker_pull(ref):
+    if not shutil.which("docker"):
+        sys.exit("cfb-pull-time: --docker needs the docker CLI and a daemon")
+    subprocess.run(["docker", "rmi", "-f", ref], capture_output=True)  # cold pull
+    t0 = time.perf_counter()
+    r = subprocess.run(["docker", "pull", "--platform", "linux/amd64", ref])
+    secs = time.perf_counter() - t0
+    if r.returncode:
+        sys.exit(f"cfb-pull-time: docker pull failed ({r.returncode})")
+    return {"mode": "docker-pull", "registry": split_ref(ref)[0], "ref": ref, "total_s": round(secs, 2)}
+
+
+def main():
+    a = parse_args()
+    try:
+        res = docker_pull(a.ref) if a.docker else registry_pull(a.ref, a.parallel)
+    except urllib.error.HTTPError as e:
+        sys.exit(f"cfb-pull-time: HTTP {e.code} from {e.url.split('?')[0]}")
+    res["host"] = os.uname().nodename
+    res["time_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    print(f"[cfb-pull-time] {res['registry']}: {res['total_s']} s total"
+          + (f", {res['bytes'] / 1e9:.2f} GB at {res['mb_per_s']} MB/s" if "bytes" in res else ""))
+    print("CFB_PULL " + json.dumps(res), flush=True)
+
+
+if __name__ == "__main__":
+    main()

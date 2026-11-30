@@ -1,0 +1,5 @@
+*
+!rootfs/
+!requirements-base.txt
+**/__pycache__
+**/*.pyc

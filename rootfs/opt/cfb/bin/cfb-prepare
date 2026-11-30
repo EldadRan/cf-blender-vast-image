@@ -1,0 +1,141 @@
+#!/bin/bash
+# cfb-prepare: fetch the service code and install it into the venv. Runs once per container.
+#
+#   git source:  CODE_REPO (https URL, no credentials in it) + CODE_REF (tag, branch or commit)
+#                [+ CODE_TOKEN (read-only, short-lived), CODE_TOKEN_USER (default x-access-token)]
+#   url source:  CODE_URL (https .whl, .tar.gz, .tgz, .tar.xz, .tar or .zip) + CODE_SHA256
+#                [+ CODE_TOKEN, sent as "Authorization: Bearer"; CODE_TOKEN_SCHEME replaces "Bearer"]
+#   optional:    CODE_SUBDIR (project dir inside the repo/archive), CODE_EXTRAS (e.g. "[server]")
+#
+# The token comes on fd 3 (CFB_TOKEN_FD=3, from cfb-entry) or, when run by hand, in CODE_TOKEN;
+# either way it ends up in an unexported shell variable only. "git fetch" gets it as an env prefix
+# (read by the GIT_ASKPASS helper) and curl from a config on stdin; both run before any fetched
+# code. It is never in a URL, argv, a file or a log line, and pip install (which runs the fetched
+# project's build hooks) has it neither in its environment nor in any ancestor's /proc environ.
+# git is limited to https and does not follow redirects, so the token goes to CODE_REPO's host only.
+set -euo pipefail
+set +x
+unset GIT_TRACE GIT_TRACE_CURL GIT_TRACE_PACKET GIT_CURL_VERBOSE GIT_TRACE2 GIT_TRACE2_EVENT
+source /opt/cfb/lib/cfb-lib.sh
+_tok=${CODE_TOKEN:-}
+unset CODE_TOKEN
+if [[ "${CFB_TOKEN_FD:-}" == 3 ]]; then
+    IFS= read -r -d '' _tok <&3 || true
+    exec 3<&-
+fi
+unset CFB_TOKEN_FD
+
+mkdir -p "$CFB_STATE_DIR"
+cfb_forget_code_info
+
+if [[ -n "${CODE_REPO:-}" && -n "${CODE_URL:-}" ]]; then
+    cfb_fail "set CODE_REPO (+CODE_REF) or CODE_URL (+CODE_SHA256), not both"
+fi
+if [[ -z "${CODE_REPO:-}" && -z "${CODE_URL:-}" ]]; then
+    cfb_log "no CODE_REPO / CODE_URL set: nothing to fetch"
+    touch "${CFB_STATE_DIR}/prepared"
+    cfb_status installed "no code source configured"
+    exit 0
+fi
+
+check_url() {  # https only, no user:pass@ in the URL
+    local name=$1 url=$2 hostpart
+    [[ "$url" == https://* ]] || cfb_fail "$name must be an https:// URL"
+    hostpart=${url#https://}; hostpart=${hostpart%%/*}
+    [[ "$hostpart" != *@* ]] || cfb_fail "$name must not contain credentials; pass the token in CODE_TOKEN"
+}
+
+pip_install() {
+    if command -v uv >/dev/null 2>&1; then
+        uv pip install --python "${CFB_VENV}/bin/python" "$@"
+    else
+        "${CFB_VENV}/bin/python" -m pip install --no-input --disable-pip-version-check "$@"
+    fi
+}
+
+rm -rf "${CFB_CODE_DIR:?}"
+mkdir -p "$CFB_CODE_DIR" "$CFB_STATE_DIR"
+rm -f "${CFB_STATE_DIR}/project_dir"
+cfb_forget_code_info
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+if [[ -n "${CODE_REPO:-}" ]]; then
+    check_url CODE_REPO "$CODE_REPO"
+    [[ -n "${CODE_REF:-}" ]] || cfb_fail "CODE_REPO needs CODE_REF (tag, branch or commit)"
+    CFB_STATUS_SOURCE=$(cfb_redact_url "$CODE_REPO"); CFB_STATUS_REF="$CODE_REF"
+    cfb_status fetching "git fetch --depth 1 $CODE_REF"
+    cfb_log "fetching $CFB_STATUS_SOURCE at $CODE_REF"
+    gitc=(git -c credential.helper= -c core.askPass=/opt/cfb/bin/cfb-git-askpass -c advice.detachedHead=false
+          -c protocol.allow=never -c protocol.https.allow=always -c http.followRedirects=false)
+    export GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=/opt/cfb/bin/cfb-git-askpass
+    "${gitc[@]}" init -q "$CFB_CODE_DIR"
+    "${gitc[@]}" -C "$CFB_CODE_DIR" remote add origin "$CODE_REPO"
+    if ! CODE_TOKEN="$_tok" "${gitc[@]}" -C "$CFB_CODE_DIR" fetch -q --depth 1 origin "$CODE_REF"; then
+        cfb_fail "git fetch of $CFB_STATUS_SOURCE at $CODE_REF failed (check the URL (redirects are not followed), the ref and the token's read access)"
+    fi
+    "${gitc[@]}" -C "$CFB_CODE_DIR" checkout -q FETCH_HEAD
+    unset GIT_ASKPASS
+    CFB_STATUS_COMMIT=$(git -C "$CFB_CODE_DIR" rev-parse HEAD)
+    if [[ "$CODE_REF" =~ ^[0-9a-f]{40}$ && "$CODE_REF" != "$CFB_STATUS_COMMIT" ]]; then
+        cfb_fail "checked out $CFB_STATUS_COMMIT, expected $CODE_REF"
+    fi
+    cfb_log "checked out $CFB_STATUS_COMMIT"
+else
+    check_url CODE_URL "$CODE_URL"
+    [[ "${CODE_SHA256:-}" =~ ^[0-9a-fA-F]{64}$ ]] || cfb_fail "CODE_URL needs CODE_SHA256 (64 hex chars)"
+    want=$(tr 'A-F' 'a-f' <<<"$CODE_SHA256")
+    CFB_STATUS_SOURCE=$(cfb_redact_url "$CODE_URL"); CFB_STATUS_REF="sha256:$want"
+    cfb_status fetching "download $CFB_STATUS_SOURCE"
+    name=${CODE_URL%%[?#]*}; name=${name##*/}
+    [[ -n "$name" ]] || name=code.bin
+    cfb_log "downloading $CFB_STATUS_SOURCE"
+    curl_cfg() {  # the token goes to curl on stdin, never in argv
+        printf 'url = "%s"\n' "$CODE_URL"
+        if [[ -n "$_tok" ]]; then
+            printf 'header = "Authorization: %s %s"\n' "${CODE_TOKEN_SCHEME:-Bearer}" "$_tok"
+        fi
+    }
+    if ! curl_cfg | curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 -o "$work/$name" -K -; then
+        cfb_fail "download of $CFB_STATUS_SOURCE failed"
+    fi
+    got=$(sha256sum "$work/$name" | cut -d' ' -f1)
+    if [[ "$got" != "$want" ]]; then
+        cfb_fail "sha256 mismatch for $CFB_STATUS_SOURCE: expected $want, got $got"
+    fi
+    cfb_log "sha256 verified"
+fi
+
+unset _tok
+cfb_save_code_info
+cfb_status installing "installing into $CFB_VENV"
+if [[ -n "${CODE_URL:-}" && "$name" == *.whl ]]; then
+    pip_install "$work/$name${CODE_EXTRAS:-}" || cfb_fail "pip install of the wheel failed"
+else
+    if [[ -n "${CODE_URL:-}" ]]; then
+        case "$name" in
+            *.tar.gz|*.tgz|*.tar.xz|*.tar) tar -xf "$work/$name" -C "$CFB_CODE_DIR" || cfb_fail "cannot unpack $name" ;;
+            *.zip) "${CFB_VENV}/bin/python" -m zipfile -e "$work/$name" "$CFB_CODE_DIR" || cfb_fail "cannot unpack $name" ;;
+            *) cfb_fail "unsupported CODE_URL file type: $name (use .whl, .tar.gz, .tgz, .tar.xz, .tar or .zip)" ;;
+        esac
+        # an archive with a single top-level directory: use that directory
+        shopt -s nullglob dotglob; entries=("$CFB_CODE_DIR"/*); shopt -u nullglob dotglob
+        if [[ ${#entries[@]} -eq 1 && -d "${entries[0]}" ]]; then
+            CFB_CODE_DIR="${entries[0]}"
+        fi
+    fi
+    proj="$CFB_CODE_DIR${CODE_SUBDIR:+/$CODE_SUBDIR}"
+    [[ -d "$proj" ]] || cfb_fail "CODE_SUBDIR '${CODE_SUBDIR:-}' not found in the fetched code"
+    if [[ -f "$proj/pyproject.toml" || -f "$proj/setup.py" ]]; then
+        pip_install -e "$proj${CODE_EXTRAS:-}" || cfb_fail "pip install -e $proj failed"
+    elif [[ -f "$proj/requirements.txt" ]]; then
+        pip_install -r "$proj/requirements.txt" || cfb_fail "pip install -r requirements.txt failed"
+    else
+        cfb_log "no pyproject.toml, setup.py or requirements.txt in $proj: nothing to install"
+    fi
+    printf '%s\n' "$proj" >"${CFB_STATE_DIR}/project_dir"
+fi
+
+touch "${CFB_STATE_DIR}/prepared"
+cfb_status installed "code installed"
+cfb_log "install done"

@@ -1,0 +1,30 @@
+#!/bin/bash
+# cfb-selftest [--device auto|OPTIX|CUDA|CPU] [--require-optix] [--allow-cpu] [--no-eevee]
+#              [--size N] [--samples N] [--video-frames N] [--output-dir DIR]
+# Cycles on OptiX and CUDA, EEVEE still + preview video; prints devices and timings. Exit 0 = pass.
+set -uo pipefail
+t0=$(date +%s.%N)
+if command -v nvidia-smi >/dev/null 2>&1; then
+    nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader 2>/dev/null \
+        | sed 's/^/[cfb-selftest] gpu: /'
+else
+    echo "[cfb-selftest] nvidia-smi not found (no NVIDIA driver mounted?)"
+fi
+out=$(blender -b --factory-startup -noaudio --python-exit-code 1 --python /opt/cfb/lib/selftest.py -- "$@" 2>&1)
+rc=$?
+line=$(grep '^CFB_SELFTEST ' <<<"$out" | tail -1)
+if [[ -z "$line" ]]; then
+    echo "$out" | tail -40
+    echo "[cfb-selftest] FAILED: blender did not report a result (exit $rc)"
+    exit 1
+fi
+[[ "${CFB_SELFTEST_VERBOSE:-0}" == 1 ]] && echo "$out"
+json=${line#CFB_SELFTEST }
+echo "$json" | jq . 2>/dev/null || echo "$json"
+total=$(awk -v a="$t0" -v b="$(date +%s.%N)" 'BEGIN{printf "%.2f", b-a}')
+if [[ $rc -eq 0 ]]; then
+    echo "[cfb-selftest] PASS: $(jq -r '[(.cycles[] | "Cycles " + .backend + " on " + (.devices|join(", ")) + " warm " + (.second_render_s|tostring) + " s")] + [(.eevee // empty | "EEVEE on " + .gl_renderer + " warm " + (.second_render_s|tostring) + " s, video " + (.video_s|tostring) + " s")] | join("; ")' <<<"$json" 2>/dev/null), total $total s"
+else
+    echo "[cfb-selftest] FAIL: $(jq -r '(.errors // ["see above"]) | join("; ")' <<<"$json" 2>/dev/null), total $total s"
+fi
+exit "$rc"

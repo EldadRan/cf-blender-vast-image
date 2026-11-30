@@ -1,0 +1,20 @@
+#!/bin/bash
+# cfb-render --blend SCENE.blend --spec JOB.json [--output-dir DIR]
+# Generic render job: open the .blend, apply the JSON spec (see /opt/cfb/lib/render_job.py),
+# render, write DIR/render_result.json. Exit 0 = all outputs written.
+set -euo pipefail
+blend="" spec="" outdir="${CFB_OUTPUT_DIR:-$PWD}"
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --blend) blend=$2; shift 2 ;;
+        --spec) spec=$2; shift 2 ;;
+        --output-dir) outdir=$2; shift 2 ;;
+        -h|--help) sed -n '2,4p' "$0"; exit 0 ;;
+        *) echo "cfb-render: unknown argument $1" >&2; exit 2 ;;
+    esac
+done
+blend=${blend:-${CFB_BLEND:-}}; spec=${spec:-${CFB_SPEC:-}}
+[[ -f "$blend" ]] || { echo "cfb-render: --blend file not found: '$blend'" >&2; exit 2; }
+[[ -f "$spec" ]] || { echo "cfb-render: --spec file not found: '$spec'" >&2; exit 2; }
+exec blender -b "$blend" -noaudio --python-exit-code 1 --python /opt/cfb/lib/render_job.py -- \
+    --spec "$spec" --output-dir "$outdir"
