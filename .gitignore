@@ -2,3 +2,5 @@ digests.json
 publish.log
 __pycache__/
 *.pyc
+tests/.docker-disk
+tests/.private-patterns
