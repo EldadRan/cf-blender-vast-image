@@ -25,9 +25,17 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 RUN set -eu; \
     series="${BLENDER_VERSION%.*}"; \
     file="blender-${BLENDER_VERSION}-linux-x64.tar.xz"; \
-    curl -fsSL --proto '=https' --retry 3 -o "/tmp/${file}" \
-        "https://download.blender.org/release/Blender${series}/${file}"; \
-    echo "${BLENDER_SHA256}  /tmp/${file}" | sha256sum -c -; \
+    ok=0; \
+    for base in https://download.blender.org/release https://mirrors.ocf.berkeley.edu/blender/release \
+                https://mirror.clarkson.edu/blender/release https://ftp.nluug.nl/pub/graphics/blender/release; do \
+        if curl -fsSL --proto '=https' --retry 3 --retry-all-errors --retry-delay 5 -o "/tmp/${file}" \
+                "${base}/Blender${series}/${file}" \
+           && echo "${BLENDER_SHA256}  /tmp/${file}" | sha256sum -c -; then \
+            ok=1; echo "blender from ${base}"; break; \
+        fi; \
+        echo "download from ${base} failed; trying the next official mirror" >&2; rm -f "/tmp/${file}"; \
+    done; \
+    [ "$ok" = 1 ] || { echo "Blender download failed on every mirror" >&2; exit 1; }; \
     mkdir -p /opt/blender; \
     tar -xJf "/tmp/${file}" -C /opt/blender --strip-components=1; \
     rm "/tmp/${file}"
@@ -58,11 +66,11 @@ RUN ln -sf /opt/blender/blender /usr/local/bin/blender
 #    base: the Python the agent expects; Blender carries its own 3.13). Other bases get one made.
 ARG VENV_PYTHON=3.11
 ENV CFB_VENV=/venv/main
-COPY requirements-base.txt /opt/cfb/requirements-base.txt
+COPY requirements-base.txt requirements-base.lock /opt/cfb/
 RUN if [ ! -x "${CFB_VENV}/bin/python" ]; then python3 -m venv "${CFB_VENV}"; fi \
  && "${CFB_VENV}/bin/python" -c 'import sys; want = tuple(map(int, sys.argv[1].split("."))); assert sys.version_info[:2] == want, sys.version' "${VENV_PYTHON}" \
  && "${CFB_VENV}/bin/python" -m pip install --no-cache-dir --upgrade pip \
- && "${CFB_VENV}/bin/python" -m pip install --no-cache-dir -r /opt/cfb/requirements-base.txt
+ && "${CFB_VENV}/bin/python" -m pip install --no-cache-dir -r /opt/cfb/requirements-base.txt -c /opt/cfb/requirements-base.lock
 
 # NVIDIA: "graphics" is needed for OptiX (libnvoptix, librtcore) and for EEVEE's EGL/Vulkan driver.
 ENV NVIDIA_VISIBLE_DEVICES=all \
@@ -74,6 +82,7 @@ ENV NVIDIA_VISIBLE_DEVICES=all \
 
 # 5. cfb scripts and /opt/blender-setup/gpu.py (small; late so edits rebuild fast).
 COPY rootfs/ /
+COPY rootfs-cuda/ /
 RUN chmod 0755 /opt/cfb/bin/* /opt/blender-setup/gpu.py && mkdir -p /var/lib/cfb /opt/service
 
 # 6. Build identity, last: changes every build, costs no layer.
@@ -95,11 +104,3 @@ LABEL org.opencontainers.image.title="cf-blender" \
 
 ENTRYPOINT ["/opt/cfb/bin/cfb-entry"]
 CMD []
-
-# ---------------------------------------------------------------- render-job image
-# Same layers plus one ENV: `docker run IMAGE --blend scene.blend --spec job.json` renders and exits.
-FROM service AS render
-ENV CFB_DEFAULT_CMD=cfb-render
-
-# ---------------------------------------------------------------- default for a plain "docker build"
-FROM service AS default

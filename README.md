@@ -22,7 +22,7 @@ container starts, from a git ref or a checksummed archive.
                                #   cf-blender-5.2.5-vast-cuda-mini-render
     ./build.sh --sizes         # also print the size of each layer
     ./build.sh --base IMAGE    # another base image (add --build-arg VENV_PYTHON=... if its venv differs)
-    ./tests/run.sh             # container tests, no GPU needed (28 checks)
+    ./tests/run.sh             # container tests, no GPU needed (30 checks)
 
 build.sh never pushes. Publishing is `publish.sh`'s job, run by CI (below).
 
@@ -48,9 +48,48 @@ error names it. (`libXt`/`libOpenGL` are missing too, but only MaterialX's GLSL 
 Other Ubuntu 24.04 bases work (`/venv/main` is created when missing; without Vast's boot the entrypoint
 runs standalone).
 
+## CPU image (no GPU, e.g. Railway)
+
+`Dockerfile.cpu` builds `cf-blender-5.2.5-cpu` with the same Blender 5.2.5, the same `/venv/main` (Python
+3.11) and libraries, and the same cfb scripts as the CUDA image, on `python:3.11.18-slim-trixie`. It has no
+CUDA, no Vast base, no supervisor and no sshd.
+
+- Rendering: Cycles on the CPU, with OpenImageDenoise (bundled with Blender). EEVEE and Workbench run on
+  software OpenGL: Mesa llvmpipe through EGL, with no display.
+- Start-up: hosts such as Railway only take a start command, so the image sets `CFB_PREPARE_COMMANDS=1`.
+  With `CODE_REPO`/`CODE_REF` (and `CODE_TOKEN`) or `CODE_URL`/`CODE_SHA256` set, the start command runs
+  *after* the fetch and install. It runs in the project directory with the venv active and without the token.
+  A failed fetch exits non-zero and the command does not run. Without a start command, `SERVICE_CMD` runs as
+  in the CUDA image (restarts and status file included).
+- Self-test: `cfb-selftest` (CPU mode by default here) prints the CPU model, the logical, affinity and Blender
+  thread counts, the cgroup CPU and memory limits, AVX2/AVX-512, and timings for Cycles CPU, Cycles + OIDN,
+  Workbench, EEVEE (software GL renderer named) and a short EEVEE H.264 preview video.
+- Tests: `tests/run-cpu.sh`. Among other things it checks that the Blender version and sha and the venv's Python
+  and library versions equal the CUDA image's.
+
+## CI layout and where tests run
+
+One workflow per image, all calling `_image.yml`. A change rebuilds and republishes only the images whose inputs it
+touches, and one image failing never blocks another.
+
+| Workflow | Image | Its own inputs | Test (in CI) |
+|---|---|---|---|
+| `image-cuda.yml` | `cf-blender-5.2.5-vast-cuda-mini` | `Dockerfile`, `tests/run.sh` | `tests/run.sh` |
+| `image-cuda-render.yml` | `cf-blender-5.2.5-vast-cuda-mini-render` | `Dockerfile`, `tests/run-render.sh` | `tests/run-render.sh` |
+| `image-cpu.yml` | `cf-blender-5.2.5-cpu` | `Dockerfile.cpu`, `tests/run-cpu.sh` | `tests/run-cpu.sh` (+ self-test in the summary) |
+
+Shared inputs, which trigger every image that uses them: `rootfs/**` (the CPU image ignores
+`rootfs/etc/supervisor/**`), `requirements-base.txt`, `requirements-base.lock`, `build.sh`, `publish.sh`, `.dockerignore`, `_image.yml`.
+`Dockerfile` is shared by the two CUDA images. A workflow's own file triggers only that image. Docs (README) trigger nothing.
+
+Tests run once each:
+- **Locally only** (no image needed), before a push: `tests/static.sh` (syntax, YAML, Dockerfile and lock agreement,
+  workflow paths, privacy grep) and `CFB_NO_BUILD=1 tests/publish-local.sh` (publish logic against local registries).
+- **In CI only** (they need the built amd64 image, which is not built on a Mac): `tests/run.sh`, `tests/run-render.sh`, `tests/run-cpu.sh`.
+
 ## Publishing (CI)
 
-`.github/workflows/build.yml` builds, runs the tests, and then publishes **the tested build** (on a
+the per-image workflows (`.github/workflows/image-*.yml`, sharing `_image.yml`) builds, runs the tests, and then publishes **the tested build** (on a
 push to `main` or a manual run with `publish=true`):
 
     ghcr.io/<GHCR_NAMESPACE>/cf-blender-5.2.5-vast-cuda-mini[-render]       always
@@ -59,7 +98,18 @@ push to `main` or a manual run with `publish=true`):
 
 `publish.sh` pushes to GHCR and reads the digest. If Docker Hub is configured, it then runs
 `skopeo copy --all --preserve-digests` to copy that digest there. It re-reads every tag on every registry
-used and fails unless all show the same digest. The digests go to the job summary and a `digests`
+used and fails unless all show the same digest. **Tags are stable: a commit is built and published once.** Each run first checks whether
+`sha-<commit>` is already on GHCR (`publish.sh --check-published`):
+
+| State | What the run does |
+|---|---|
+| not published | build, test, push (`publish.sh`) |
+| published | skip build and tests; copy the existing digest, e.g. to Docker Hub (`--from-existing`); no tag moves |
+| manual run with `rebuild=true` | build, test, push, and move `sha-<commit>` to the new digest (`--rebuild`) |
+| only some images published | fail; re-run with `rebuild=true` |
+
+The dated tag `blender-<version>-<YYYYMMDD>` follows the newest build of its day; a copy only creates it, never moves it.
+The digests go to the job summary and a `digests`
 artifact (`digests.json`; `"dockerhub": null` when skipped). Pull by digest downstream.
 
 | Registry | Kind | Name | |
@@ -104,6 +154,7 @@ unpacking. Private images: `REGISTRY_USER` / `REGISTRY_TOKEN` (never printed).
 | `SERVICE_CMD` | shell command run in the project directory with the venv active |
 | `SERVICE_PORT` | the port the service listens on (reported in the status file; `/health` is the service's job) |
 | `CFB_STATUS_PORT` | optional: serve `/status.json` on this port during start-up |
+| `CFB_MINIMAL_SERVICES=1` | Vast boot without its UI/sync services (caddy, instance_portal, jupyter, syncthing, tensorboard, tunnel_manager, pyworker): their supervisor conf files are set aside before supervisord starts, and the boot gets `--no-force-jupyter --no-update-portal`. Kept: SSH, cron, cfb-service, `PROVISIONING_SCRIPT`, `CONTAINER_ID`/`CONTAINER_API_KEY`. Default off; turning it off again restores them. Measured in emulation with a portal configured: 39 → 11 processes, ~900 → ~60 MB anonymous memory |
 | `CFB_STANDALONE=1` | skip Vast's boot (no SSH/portal), run the service as the main process |
 
 **Deliberate deviation from "leave the base's boot as is":** the image's ENTRYPOINT is
@@ -209,5 +260,5 @@ inside `--output-dir`. Video (e.g. an EEVEE preview): `"engine": "BLENDER_EEVEE"
     rootfs/etc/supervisor/conf.d/ cfb-service.conf (used by Vast's supervisor)
     tests/run.sh                  container tests (no GPU needed)
     tests/publish-local.sh        publish.sh against two local registries
-    .github/workflows/build.yml   CI: build, tests, publish when configured
+    .github/workflows/            image-cuda.yml, image-cuda-render.yml, image-cpu.yml (+ _image.yml): one per image
     LICENSE                       MIT

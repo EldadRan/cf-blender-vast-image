@@ -1,0 +1,17 @@
+# Exact versions for requirements-base.txt, installed with -c by Dockerfile AND Dockerfile.cpu,
+# so the CUDA and CPU images carry the same libraries. Update both images together: change a
+# version here and both workflows rebuild.
+boto3==1.44.15
+botocore==1.44.15
+certifi==2026.11.20
+charset-normalizer==3.5.3
+idna==3.20
+jmespath==1.1.0
+numpy==2.4.6
+pillow==12.3.0
+python-dateutil==2.9.0.post0
+PyYAML==6.0.3
+requests==2.34.2
+s3transfer==0.19.3
+six==1.17.0
+urllib3==2.8.0

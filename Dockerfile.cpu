@@ -1,0 +1,98 @@
+# syntax=docker/dockerfile:1.7
+# CPU-only variant of cf-blender, for hosts without a GPU (e.g. Railway): same Blender, same
+# Python 3.11 venv and libraries, same cfb scripts as the CUDA image; no CUDA, no Vast base.
+# Rendering: Cycles on the CPU (OpenImageDenoise bundled with Blender), EEVEE and Workbench on
+# software OpenGL (Mesa llvmpipe through EGL, no display).
+#
+# Layers, heaviest and most stable first: slim Python base > apt (X/GL client libs, Mesa,
+# ffmpeg, git) > Blender > venv libs > cfb scripts > build identity.
+#
+# Keep BLENDER_VERSION / BLENDER_SHA256 equal to the Dockerfile's (tests/run-cpu.sh checks).
+
+ARG BASE_IMAGE=python:3.11.18-slim-trixie
+
+# ---------------------------------------------------------------- blender download stage
+FROM --platform=linux/amd64 debian:trixie-slim AS blender
+ARG BLENDER_VERSION=5.2.5
+ARG BLENDER_SHA256=6a93f1316ea794dec3027129fbc05f48b368184be25a8f993dd0301a6020a204
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl xz-utils \
+ && rm -rf /var/lib/apt/lists/*
+RUN set -eu; \
+    series="${BLENDER_VERSION%.*}"; \
+    file="blender-${BLENDER_VERSION}-linux-x64.tar.xz"; \
+    ok=0; \
+    for base in https://download.blender.org/release https://mirrors.ocf.berkeley.edu/blender/release \
+                https://mirror.clarkson.edu/blender/release https://ftp.nluug.nl/pub/graphics/blender/release; do \
+        if curl -fsSL --proto '=https' --retry 3 --retry-all-errors --retry-delay 5 -o "/tmp/${file}" \
+                "${base}/Blender${series}/${file}" \
+           && echo "${BLENDER_SHA256}  /tmp/${file}" | sha256sum -c -; then \
+            ok=1; echo "blender from ${base}"; break; \
+        fi; \
+        echo "download from ${base} failed; trying the next official mirror" >&2; rm -f "/tmp/${file}"; \
+    done; \
+    [ "$ok" = 1 ] || { echo "Blender download failed on every mirror" >&2; exit 1; }; \
+    mkdir -p /opt/blender; \
+    tar -xJf "/tmp/${file}" -C /opt/blender --strip-components=1; \
+    rm "/tmp/${file}"
+
+# ---------------------------------------------------------------- cpu image
+FROM --platform=linux/amd64 ${BASE_IMAGE} AS cpu
+ARG BLENDER_VERSION=5.2.5
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+ENV DEBIAN_FRONTEND=noninteractive
+
+# Tools the start-up layer uses (git, curl, jq, xz), ffmpeg as in the CUDA image, the X11/GL
+# client libs Blender links (found with ldd on this base), and Mesa for software OpenGL:
+# libegl-mesa0 (EGL vendor), libgl1-mesa-dri (llvmpipe), libgbm1, libglx-mesa0.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates curl git jq xz-utils ffmpeg \
+        libx11-6 libxext6 libxi6 libxxf86vm1 libxfixes3 libxrender1 libxkbcommon0 libsm6 libice6 \
+        libgl1 libglx0 libopengl0 libegl1 libegl-mesa0 libglx-mesa0 libgl1-mesa-dri libgbm1 \
+ && rm -rf /var/lib/apt/lists/*
+
+COPY --from=blender /opt/blender /opt/blender
+RUN ln -sf /opt/blender/blender /usr/local/bin/blender \
+ && missing=$(ldd /opt/blender/blender | grep 'not found' || true) \
+ && if [ -n "$missing" ]; then echo "blender is missing libraries: $missing" >&2; exit 1; fi
+
+# Same venv path and Python as the CUDA image (/venv/main, 3.11).
+ARG VENV_PYTHON=3.11
+ENV CFB_VENV=/venv/main
+COPY requirements-base.txt requirements-base.lock /opt/cfb/
+RUN python3 -m venv "${CFB_VENV}" \
+ && "${CFB_VENV}/bin/python" -c 'import sys; want = tuple(map(int, sys.argv[1].split("."))); assert sys.version_info[:2] == want, sys.version' "${VENV_PYTHON}" \
+ && "${CFB_VENV}/bin/python" -m pip install --no-cache-dir --upgrade pip \
+ && "${CFB_VENV}/bin/python" -m pip install --no-cache-dir -r /opt/cfb/requirements-base.txt -c /opt/cfb/requirements-base.lock
+
+# CFB_VARIANT=cpu: cfb-selftest runs its CPU checks. CFB_PREPARE_COMMANDS=1: a start command
+# (Railway) runs after the CODE_* fetch + install. CFB_STANDALONE=1: no Vast boot here.
+ENV CFB_VARIANT=cpu \
+    CFB_PREPARE_COMMANDS=1 \
+    CFB_STANDALONE=1 \
+    CFB_HOME=/opt/cfb \
+    CFB_STATE_DIR=/var/lib/cfb \
+    CFB_CODE_DIR=/opt/service \
+    PATH=/opt/cfb/bin:/venv/main/bin:${PATH}
+
+COPY rootfs/ /
+COPY rootfs-cpu/ /
+RUN chmod 0755 /opt/cfb/bin/* && mkdir -p /var/lib/cfb /opt/service
+
+ARG BLENDER_SHA256=6a93f1316ea794dec3027129fbc05f48b368184be25a8f993dd0301a6020a204
+ARG IMAGE_TAG=dev
+ARG BUILD_COMMIT=unknown
+ARG BUILD_UTC=unknown
+ENV BLENDER_VERSION=${BLENDER_VERSION} \
+    BLENDER_SHA256=${BLENDER_SHA256} \
+    IMAGE_TAG=${IMAGE_TAG} \
+    BUILD_COMMIT=${BUILD_COMMIT} \
+    BUILD_UTC=${BUILD_UTC}
+LABEL org.opencontainers.image.title="cf-blender-cpu" \
+      org.opencontainers.image.description="Generic headless Blender (Cycles CPU, EEVEE/Workbench on Mesa llvmpipe), no GPU" \
+      org.opencontainers.image.version="${IMAGE_TAG}" \
+      org.opencontainers.image.revision="${BUILD_COMMIT}" \
+      org.opencontainers.image.created="${BUILD_UTC}" \
+      org.opencontainers.image.licenses="MIT"
+
+ENTRYPOINT ["/opt/cfb/bin/cfb-entry"]
+CMD []
