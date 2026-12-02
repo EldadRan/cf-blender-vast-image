@@ -140,17 +140,21 @@ def cpu_info(scene):
 
 def oidn(scene, args, result):
     """Cycles CPU render with the OpenImageDenoise denoiser (bundled with Blender)."""
-    # Cycles lists OPENIMAGEDENOISE as a denoiser only when Blender was built with OIDN
-    denoisers = [i.identifier for i in scene.cycles.bl_rna.properties["denoiser"].enum_items]
-    libs = sorted(f for f in os.listdir(os.path.join(os.path.dirname(bpy.app.binary_path), "lib"))
-                  if f.startswith("libOpenImageDenoise")) if bpy.app.binary_path else []
-    entry = {"built_in": "OPENIMAGEDENOISE" in denoisers, "denoisers": denoisers, "libs": libs[:4]}
+    # Cycles fills its denoiser list at run time, so test it directly: selecting OPENIMAGEDENOISE
+    # raises TypeError when Blender has no OIDN. Also list the bundled OIDN libraries.
+    libdir = os.path.join(os.path.dirname(bpy.app.binary_path or "/opt/blender/blender"), "lib")
+    libs = sorted(f for f in os.listdir(libdir) if f.startswith("libOpenImageDenoise")) if os.path.isdir(libdir) else []
+    entry = {"built_in": False, "libs": [l for l in libs if l.endswith(".so") or ".so." in l][:6]}
     result["oidn"] = entry
     scene.render.engine = "CYCLES"
     scene.cycles.device = "CPU"
     try:
         scene.cycles.use_denoising = True
-        scene.cycles.denoiser = "OPENIMAGEDENOISE"
+        try:
+            scene.cycles.denoiser = "OPENIMAGEDENOISE"
+            entry["built_in"] = scene.cycles.denoiser == "OPENIMAGEDENOISE"
+        except TypeError:
+            entry["built_in"] = False
         if hasattr(scene.cycles, "denoising_use_gpu"):
             scene.cycles.denoising_use_gpu = False
         entry["render_s"] = still(scene, os.path.join(args.output_dir, "cycles_cpu_oidn.png"))
