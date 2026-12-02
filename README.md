@@ -67,9 +67,29 @@ CUDA, no Vast base, no supervisor and no sshd.
 - Tests: `tests/run-cpu.sh`. Among other things it checks that the Blender version and sha and the venv's Python
   and library versions equal the CUDA image's.
 
+## CI layout and where tests run
+
+One workflow per image, all calling `_image.yml`. A change rebuilds and republishes only the images whose inputs it
+touches, and one image failing never blocks another.
+
+| Workflow | Image | Its own inputs | Test (in CI) |
+|---|---|---|---|
+| `image-cuda.yml` | `cf-blender-5.2.5-vast-cuda-mini` | `Dockerfile`, `tests/run.sh` | `tests/run.sh` |
+| `image-cuda-render.yml` | `cf-blender-5.2.5-vast-cuda-mini-render` | `Dockerfile`, `tests/run-render.sh` | `tests/run-render.sh` |
+| `image-cpu.yml` | `cf-blender-5.2.5-cpu` | `Dockerfile.cpu`, `tests/run-cpu.sh` | `tests/run-cpu.sh` (+ self-test in the summary) |
+
+Shared inputs, which trigger every image that uses them: `rootfs/**` (the CPU image ignores
+`rootfs/etc/supervisor/**`), `requirements-base.txt`, `requirements-base.lock`, `build.sh`, `publish.sh`, `.dockerignore`, `_image.yml`.
+`Dockerfile` is shared by the two CUDA images. A workflow's own file triggers only that image. Docs (README) trigger nothing.
+
+Tests run once each:
+- **Locally only** (no image needed), before a push: `tests/static.sh` (syntax, YAML, Dockerfile and lock agreement,
+  workflow paths, privacy grep) and `CFB_NO_BUILD=1 tests/publish-local.sh` (publish logic against local registries).
+- **In CI only** (they need the built amd64 image, which is not built on a Mac): `tests/run.sh`, `tests/run-render.sh`, `tests/run-cpu.sh`.
+
 ## Publishing (CI)
 
-`.github/workflows/build.yml` builds, runs the tests, and then publishes **the tested build** (on a
+the per-image workflows (`.github/workflows/image-*.yml`, sharing `_image.yml`) builds, runs the tests, and then publishes **the tested build** (on a
 push to `main` or a manual run with `publish=true`):
 
     ghcr.io/<GHCR_NAMESPACE>/cf-blender-5.2.5-vast-cuda-mini[-render]       always
@@ -240,5 +260,5 @@ inside `--output-dir`. Video (e.g. an EEVEE preview): `"engine": "BLENDER_EEVEE"
     rootfs/etc/supervisor/conf.d/ cfb-service.conf (used by Vast's supervisor)
     tests/run.sh                  container tests (no GPU needed)
     tests/publish-local.sh        publish.sh against two local registries
-    .github/workflows/build.yml   CI: build, tests, publish when configured
+    .github/workflows/            image-cuda.yml, image-cuda-render.yml, image-cpu.yml (+ _image.yml): one per image
     LICENSE                       MIT
