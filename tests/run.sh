@@ -1,14 +1,23 @@
 #!/usr/bin/env bash
-# Container tests that need no GPU: ./tests/run.sh [IMAGE]
+# Container tests for the CUDA base image that need no GPU: ./tests/run.sh [IMAGE]
+# (the render image has tests/run-render.sh, the CPU image tests/run-cpu.sh)
 # Uses the network (github.com, pypi) but no paid services. Sends a FAKE token to github.com.
 set -uo pipefail
+cd "$(dirname "$0")/.."
 IMG=${1:-cf-blender-5.2.5-vast-cuda-mini:local}
-RIMG=${2:-cf-blender-5.2.5-vast-cuda-mini-render:local}
 FAKE=cfbFAKEtoken$RANDOM$RANDOM
 pass=0 fail=0
 ok()  { echo "PASS  $*"; pass=$((pass+1)); }
 bad() { echo "FAIL  $*"; fail=$((fail+1)); }
 run() { docker run --rm --platform linux/amd64 "$@"; }
+lock_check() {  # lock_check IMAGE: the venv's versions equal requirements-base.lock
+    local want have
+    want=$(grep -v '^#' requirements-base.lock | grep . | tr 'A-Z' 'a-z' | sort)
+    have=$(docker run --rm --platform linux/amd64 --entrypoint /venv/main/bin/python "$1" -m pip list --format=freeze 2>/dev/null \
+           | tr 'A-Z' 'a-z' | grep -F -f <(sed 's/==.*/==/' <<<"$want") | sort)
+    [[ "$want" == "$have" ]] && ok "venv libraries equal requirements-base.lock ($(wc -l <<<"$want" | tr -d ' ') pins)" \
+        || { bad "venv libraries differ from requirements-base.lock"; diff <(echo "$want") <(echo "$have"); }
+}
 no_token_in() {  # <container> : the fake token appears nowhere in its filesystem or logs
     local c=$1
     if docker export "$c" | tar -xOf - 2>/dev/null | grep -aq "$FAKE"; then return 1; fi
@@ -22,6 +31,7 @@ v=$(run "$IMG" blender --version 2>/dev/null | head -1)
 p=$(run "$IMG" python -c 'import sys,numpy,PIL,requests,boto3,yaml; print(sys.version.split()[0])')
 [[ "$p" == 3.11.* ]] && ok "venv python $p with base libs" || bad "venv python: $p"
 run "$IMG" ffmpeg -hide_banner -version >/dev/null && ok "ffmpeg" || bad "ffmpeg"
+lock_check "$IMG"
 id=$(run "$IMG" bash -c 'echo "$BLENDER_VERSION|$BLENDER_SHA256|$IMAGE_TAG|$BUILD_COMMIT|$BUILD_UTC|$NVIDIA_DRIVER_CAPABILITIES"')
 [[ "$id" == 5.2.5\|6a93f1316ea7*\|*:sha-*\|*\|20*\|compute,utility,graphics ]] && ok "identity ENV: $id" || bad "identity ENV: $id"
 out=$(run "$IMG" blender -b --factory-startup -noaudio --python /opt/blender-setup/gpu.py 2>&1); rc=$?
@@ -151,31 +161,6 @@ sha=$(curl -fsSL "$url" | shasum -a 256 | cut -d' ' -f1)
 out=$(run -e CFB_STANDALONE=1 -e CODE_URL="$url" -e CODE_SHA256="$sha" \
       -e SERVICE_CMD='python -c "import sample; print(\"url-ok\")"' "$IMG" 2>&1); rc=$?
 [[ $rc -eq 0 ]] && grep -q url-ok <<<"$out" && ok "url + sha256 + install" || { bad "url install (rc $rc)"; echo "$out" | tail; }
-
-echo "== render job (CPU)"
-d=$(mktemp -d)
-cat >"$d/spec.json" <<'JSON'
-{"engine": "CYCLES", "device": "CPU", "resolution": [48, 32], "samples": 2,
- "frame_start": 1, "frame_end": 2, "output": {"path": "frames/f_####", "format": "PNG"}}
-JSON
-run -v "$d:/job" "$IMG" blender -b --factory-startup -noaudio --python-expr \
-    'import bpy; bpy.ops.wm.save_as_mainfile(filepath="/job/scene.blend")' >/dev/null 2>&1
-run -v "$d:/job" "$RIMG" --blend /job/scene.blend --spec /job/spec.json --output-dir /job/out >"$d/log" 2>&1; rc=$?
-[[ $rc -eq 0 && -f "$d/out/frames/f_0001.png" && -f "$d/out/frames/f_0002.png" && -f "$d/out/render_result.json" ]] \
-    && ok "render target: 2 frames + render_result.json" || { bad "render job (rc $rc)"; tail -20 "$d/log"; }
-sed 's/"frame_end": 2/"frame_end": 0/' "$d/spec.json" >"$d/spec_bad.json"
-out=$(run -v "$d:/job" "$RIMG" --blend /job/scene.blend --spec /job/spec_bad.json --output-dir /job/outb 2>&1); rc=$?
-[[ $rc -ne 0 ]] && grep -q 'bad frame range' <<<"$out" && ok "render job: bad frame range fails" || bad "bad frame range (rc $rc)"
-sed 's/"device": "CPU"/"device": "auto"/' "$d/spec.json" >"$d/spec_auto.json"
-out=$(run -v "$d:/job" "$RIMG" --blend /job/scene.blend --spec /job/spec_auto.json --output-dir /job/out2 2>&1); rc=$?
-[[ $rc -ne 0 ]] && grep -q 'no OptiX or CUDA device found' <<<"$out" && ok "render job: no silent CPU fallback" || bad "render auto without GPU (rc $rc)"
-cat >"$d/spec_video.json" <<'JSON'
-{"engine": "BLENDER_EEVEE", "resolution": [64, 48], "samples": 4, "frame_start": 1, "frame_end": 4,
- "output": {"path": "video/preview", "format": "FFMPEG", "ffmpeg": {"codec": "H264", "fps": 24}}}
-JSON
-run -v "$d:/job" "$RIMG" --blend /job/scene.blend --spec /job/spec_video.json --output-dir /job/out3 >"$d/log3" 2>&1; rc=$?
-ls "$d"/out3/video/preview*.mp4 >/dev/null 2>&1 && [[ $rc -eq 0 ]] && ok "render job: EEVEE preview video" || { bad "render EEVEE video (rc $rc)"; tail -15 "$d/log3"; }
-rm -rf "$d" /tmp/cfb-test-$$.log
 
 echo; echo "passed $pass, failed $fail"
 [[ $fail -eq 0 ]]

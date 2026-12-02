@@ -50,11 +50,11 @@ RUN ln -sf /opt/blender/blender /usr/local/bin/blender \
 # Same venv path and Python as the CUDA image (/venv/main, 3.11).
 ARG VENV_PYTHON=3.11
 ENV CFB_VENV=/venv/main
-COPY requirements-base.txt /opt/cfb/requirements-base.txt
+COPY requirements-base.txt requirements-base.lock /opt/cfb/
 RUN python3 -m venv "${CFB_VENV}" \
  && "${CFB_VENV}/bin/python" -c 'import sys; want = tuple(map(int, sys.argv[1].split("."))); assert sys.version_info[:2] == want, sys.version' "${VENV_PYTHON}" \
  && "${CFB_VENV}/bin/python" -m pip install --no-cache-dir --upgrade pip \
- && "${CFB_VENV}/bin/python" -m pip install --no-cache-dir -r /opt/cfb/requirements-base.txt
+ && "${CFB_VENV}/bin/python" -m pip install --no-cache-dir -r /opt/cfb/requirements-base.txt -c /opt/cfb/requirements-base.lock
 
 # CFB_VARIANT=cpu: cfb-selftest runs its CPU checks. CFB_PREPARE_COMMANDS=1: a start command
 # (Railway) runs after the CODE_* fetch + install. CFB_STANDALONE=1: no Vast boot here.

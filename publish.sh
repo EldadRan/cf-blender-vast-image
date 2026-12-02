@@ -3,9 +3,12 @@
 # SAME build, by digest, with the same tags. Meant for CI (.github/workflows/build.yml); runs
 # locally only with --owner-approved, because publishing is the owner's decision.
 #
-#   ./publish.sh --check-published --ghcr-namespace OWNER
-#       prints yes (sha-<commit> on GHCR for every image), no (for none) or partial
-#   ./publish.sh --ghcr-namespace OWNER [--dockerhub-namespace OWNER] [--from-existing | --rebuild]
+#   ./publish.sh --check-published --ghcr-namespace OWNER [--image KEY]
+#       prints yes (sha-<commit> on GHCR for every selected image), no (for none) or partial
+#   ./publish.sh --ghcr-namespace OWNER [--image KEY] [--dockerhub-namespace OWNER] [--from-existing | --rebuild]
+#
+# --image service|render|cpu (or a comma list) publishes or checks only those images: only their
+# own tags move, no other image is touched. Without --image: all three.
 #
 # Modes:
 #   default          push the local build (<repo>:sha-<commit>). Refuses if sha-<commit> already
@@ -23,7 +26,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-ghcr_ns="" hub_ns="" approved=0 mode=build
+ghcr_ns="" hub_ns="" approved=0 mode=build image=""
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --ghcr-namespace) ghcr_ns=$2; shift 2 ;;
@@ -32,7 +35,8 @@ while [[ $# -gt 0 ]]; do
         --from-existing) mode=existing; shift ;;
         --rebuild) mode=rebuild; shift ;;
         --check-published) mode=check; shift ;;
-        -h|--help) sed -n '2,24p' "$0"; exit 0 ;;
+        --image) image=$2; shift 2 ;;
+        -h|--help) sed -n '2,28p' "$0"; exit 0 ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
     esac
 done
@@ -50,7 +54,17 @@ BLENDER_VERSION=$(sed -n 's/^ARG BLENDER_VERSION=//p' Dockerfile | head -1)
 commit=$(git rev-parse --short=12 HEAD)
 name="cf-blender-${BLENDER_VERSION}-vast-cuda-mini"
 sha_tag="sha-$commit"
-repos=("$name" "$name-render" "cf-blender-${BLENDER_VERSION}-cpu")
+all=("$name" "$name-render" "cf-blender-${BLENDER_VERSION}-cpu")
+repos=()
+IFS=, read -r -a keys <<<"${image:-service,render,cpu}"
+for k in "${keys[@]}"; do
+    case "$k" in
+        service) repos+=("$name") ;;
+        render)  repos+=("$name-render") ;;
+        cpu)     repos+=("cf-blender-${BLENDER_VERSION}-cpu") ;;
+        *) echo "publish.sh: --image takes service, render, cpu (comma-separated)" >&2; exit 2 ;;
+    esac
+done
 
 # tag_digest REF: the manifest digest; empty when the tag does not exist; any other error fails
 tag_digest() {

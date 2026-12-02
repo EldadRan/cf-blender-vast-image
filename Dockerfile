@@ -58,11 +58,11 @@ RUN ln -sf /opt/blender/blender /usr/local/bin/blender
 #    base: the Python the agent expects; Blender carries its own 3.13). Other bases get one made.
 ARG VENV_PYTHON=3.11
 ENV CFB_VENV=/venv/main
-COPY requirements-base.txt /opt/cfb/requirements-base.txt
+COPY requirements-base.txt requirements-base.lock /opt/cfb/
 RUN if [ ! -x "${CFB_VENV}/bin/python" ]; then python3 -m venv "${CFB_VENV}"; fi \
  && "${CFB_VENV}/bin/python" -c 'import sys; want = tuple(map(int, sys.argv[1].split("."))); assert sys.version_info[:2] == want, sys.version' "${VENV_PYTHON}" \
  && "${CFB_VENV}/bin/python" -m pip install --no-cache-dir --upgrade pip \
- && "${CFB_VENV}/bin/python" -m pip install --no-cache-dir -r /opt/cfb/requirements-base.txt
+ && "${CFB_VENV}/bin/python" -m pip install --no-cache-dir -r /opt/cfb/requirements-base.txt -c /opt/cfb/requirements-base.lock
 
 # NVIDIA: "graphics" is needed for OptiX (libnvoptix, librtcore) and for EEVEE's EGL/Vulkan driver.
 ENV NVIDIA_VISIBLE_DEVICES=all \

@@ -1,17 +1,24 @@
 #!/usr/bin/env bash
-# Tests for the CPU image (Dockerfile.cpu), no GPU: ./tests/run-cpu.sh [CPU_IMAGE [CUDA_IMAGE]]
+# Tests for the CPU image (Dockerfile.cpu), no GPU: ./tests/run-cpu.sh [CPU_IMAGE]
 # Uses the network (github.com, pypi). Sends a FAKE token to github.com.
 set -uo pipefail
 cd "$(dirname "$0")/.."
 IMG=${1:-cf-blender-5.2.5-cpu:local}
-GPU_IMG=${2:-cf-blender-5.2.5-vast-cuda-mini:local}
 FAKE=cfbFAKEtoken$RANDOM$RANDOM
 pass=0 fail=0
 ok()  { echo "PASS  $*"; pass=$((pass+1)); }
 bad() { echo "FAIL  $*"; fail=$((fail+1)); }
 run() { docker run --rm --platform linux/amd64 "$@"; }
+lock_check() {  # lock_check IMAGE: the venv's versions equal requirements-base.lock
+    local want have
+    want=$(grep -v '^#' requirements-base.lock | grep . | tr 'A-Z' 'a-z' | sort)
+    have=$(docker run --rm --platform linux/amd64 --entrypoint /venv/main/bin/python "$1" -m pip list --format=freeze 2>/dev/null \
+           | tr 'A-Z' 'a-z' | grep -F -f <(sed 's/==.*/==/' <<<"$want") | sort)
+    [[ "$want" == "$have" ]] && ok "venv libraries equal requirements-base.lock ($(wc -l <<<"$want" | tr -d ' ') pins)" \
+        || { bad "venv libraries differ from requirements-base.lock"; diff <(echo "$want") <(echo "$have"); }
+}
 
-echo "== same Blender, Python and libraries as the CUDA image"
+echo "== same Blender, Python and libraries as the CUDA image (shared sha, shared lock file)"
 for k in BLENDER_VERSION BLENDER_SHA256; do
     a=$(sed -n "s/^ARG $k=//p" Dockerfile | head -1); b=$(sed -n "s/^ARG $k=//p" Dockerfile.cpu | head -1)
     [[ -n "$a" && "$a" == "$b" ]] && ok "$k equal in Dockerfile and Dockerfile.cpu ($a)" || bad "$k differs: '$a' vs '$b'"
@@ -20,11 +27,7 @@ v=$(run "$IMG" blender --version 2>/dev/null | head -1)
 [[ "$v" == "Blender 5.2"* ]] && ok "blender: $v" || bad "blender --version: $v"
 p=$(run "$IMG" python -c 'import sys,numpy,PIL,requests,boto3,yaml; print(sys.version.split()[0])')
 [[ "$p" == 3.11.* ]] && ok "venv python $p with base libs" || bad "venv python: $p"
-if docker image inspect "$GPU_IMG" >/dev/null 2>&1; then
-    freeze='/venv/main/bin/python -m pip list --format=freeze 2>/dev/null | grep -i -E "^(numpy|pillow|requests|boto3|botocore|pyyaml)==" | sort'
-    a=$(run --entrypoint bash "$GPU_IMG" -c "/venv/main/bin/python -V; $freeze"); b=$(run --entrypoint bash "$IMG" -c "/venv/main/bin/python -V; $freeze")
-    [[ "$a" == "$b" ]] && ok "venv Python and library versions equal to the CUDA image" || { bad "venv differs from the CUDA image"; diff <(echo "$a") <(echo "$b"); }
-fi
+lock_check "$IMG"
 for t in ffmpeg git curl jq; do run "$IMG" bash -c "command -v $t" >/dev/null && ok "$t present" || bad "$t missing"; done
 run --entrypoint bash "$IMG" -c '! test -e /opt/instance-tools && ! test -e /etc/supervisor && ! command -v nvidia-smi' \
     && ok "no Vast boot, no supervisor, no NVIDIA tools" || bad "GPU/Vast leftovers in the CPU image"

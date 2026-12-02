@@ -1,5 +1,6 @@
 *
 !rootfs/
 !requirements-base.txt
+!requirements-base.lock
 **/__pycache__
 **/*.pyc
