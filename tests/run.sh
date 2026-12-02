@@ -55,7 +55,7 @@ docker run --platform linux/amd64 --name "$c" -e CFB_STANDALONE=1 \
 st=$(docker cp "$c:/var/lib/cfb/status.json" - | tar -xOf -)
 grep -q '"state":"exited"' <<<"$st" && grep -q '"code_commit":"[0-9a-f]\{40\}"' <<<"$st" && ok "status: exited with commit" || bad "status: $st"
 no_token_in "$c" && ok "token not on disk or in logs (standalone)" || bad "TOKEN FOUND (standalone)"
-docker rm -f "$c" >/dev/null
+docker rm -f -v "$c" >/dev/null
 
 echo "== git fetch with Vast boot (token must not reach /etc/environment)"
 c=cfb-test-vast-$$
@@ -71,7 +71,7 @@ done
 docker exec "$c" grep -q CODE_REPO /etc/environment && ok "vast boot wrote /etc/environment" || bad "/etc/environment not written (test is not meaningful)"
 docker exec "$c" grep -q CODE_TOKEN /etc/environment && bad "CODE_TOKEN in /etc/environment" || ok "no CODE_TOKEN in /etc/environment"
 no_token_in "$c" && ok "token not on disk or in logs (vast boot)" || bad "TOKEN FOUND (vast boot)"
-docker rm -f "$c" >/dev/null
+docker rm -f -v "$c" >/dev/null
 
 echo "== CFB_MINIMAL_SERVICES=1: Vast boot without its UI/sync services"
 c=cfb-test-min-$$
@@ -86,7 +86,7 @@ progs=$(docker exec "$c" bash -c "supervisorctl status | awk '{print \$1}' | sor
 [[ "$progs" == "cfb-service cron " ]] && ok "minimal: supervisor runs only cfb-service and cron" || bad "minimal: programs '$progs'"
 docker exec "$c" bash -c 'source /opt/cfb/lib/cfb-lib.sh; cfb_minimal_services 0; ls /etc/supervisor/conf.d' | grep -q '^jupyter.conf$' \
     && ok "minimal off again restores the services' conf files" || bad "minimal restore"
-docker rm -f "$c" >/dev/null
+docker rm -f -v "$c" >/dev/null
 
 echo "== the install step (pip/uv, which runs the project's build hooks) does not see the token"
 d=$(mktemp -d)
@@ -146,7 +146,7 @@ st=$(docker cp "$c:/var/lib/cfb/status.json" - | tar -xOf -)
 n=$(docker logs "$c" 2>&1 | grep -c '^crash')
 [[ $rc -eq 3 && $n -eq 4 && "$st" == *'"state":"failed"'* && "$st" == *'"restarts":3'* ]] \
     && ok "1 start + 3 restarts, status failed, restarts 3" || bad "restarts (rc $rc, runs $n): $st"
-docker rm -f "$c" >/dev/null
+docker rm -f -v "$c" >/dev/null
 
 echo "== secrets in a presigned URL are redacted"
 out=$(run -e CFB_STANDALONE=1 -e CFB_STATUS_FILE=/tmp/st.json \

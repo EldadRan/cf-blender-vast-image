@@ -45,7 +45,7 @@ st=$(docker cp "$c:/var/lib/cfb/status.json" - | tar -xOf -)
 [[ "$st" == *'"state":"running"'* && "$st" == *'"code_commit":"'[0-9a-f]* ]] && ok "status.json: running with commit" || bad "status: $st"
 if docker export "$c" | tar -xOf - 2>/dev/null | grep -aq "$FAKE" || docker logs "$c" 2>&1 | grep -q "$FAKE"; then
     bad "TOKEN FOUND on disk or in logs"; else ok "token not on disk or in logs"; fi
-docker rm -f "$c" >/dev/null; rm -f /tmp/cfb-cpu-$$.log
+docker rm -f -v "$c" >/dev/null; rm -f /tmp/cfb-cpu-$$.log
 
 out=$(run "$IMG" echo plain-command 2>&1)
 [[ "$out" == plain-command ]] && ok "without CODE_* a start command runs directly" || bad "plain command: $out"

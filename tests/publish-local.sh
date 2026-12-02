@@ -5,8 +5,15 @@
 # else. Needs ./build.sh images at the current clean commit; rebuilds once for the rebuild case.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source tests/docker-guard.sh
+docker_guard || exit 2
 a=cfb-pubtest-a-$$ b=cfb-pubtest-b-$$
-cleanup() { docker rm -f "$a" "$b" >/dev/null 2>&1 || true; rm -f digests.json; }
+cleanup() {
+    # -v: the registries' anonymous data volumes hold full image copies (~3 GB each)
+    docker rm -f -v "$a" "$b" >/dev/null 2>&1 || true
+    docker image ls --format '{{.Repository}}:{{.Tag}}' | grep '^localhost:510[12]/' | xargs docker image rm -f >/dev/null 2>&1 || true
+    rm -f digests.json
+}
 trap cleanup EXIT
 docker run -d --name "$a" -p 127.0.0.1:5101:5000 registry:2 >/dev/null
 docker run -d --name "$b" -p 127.0.0.1:5102:5000 registry:2 >/dev/null

@@ -14,11 +14,21 @@
 #   5. cpu: the CPU self-test code, run in a CUDA stand-in (informational only: the CPU image itself
 #      is built in CI, so tests/run-cpu.sh always runs there)
 #
+# Docker: tests/docker-guard.sh must pass (Docker's disk on Base_Storage, enough free space);
+# everything runs one container at a time; stand-in images are removed at the end.
 # Commit your changes first (fingerprints are of committed content), run this, then commit
 # tests/local-passed and push.
 set -uo pipefail
 cd "$(dirname "$0")/.."
 source tests/inputs.sh
+source tests/docker-guard.sh
+docker_guard || exit 2
+# remove what this run creates (stand-in images, the local render build), whatever happens
+cleanup() {
+    docker image rm -f cfb-local-standin-service:test cfb-local-standin-cpucode:test >/dev/null 2>&1 || true
+    docker image prune -f >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
 BV=$(sed -n 's/^ARG BLENDER_VERSION=//p' Dockerfile | head -1)
 NAME="cf-blender-${BV}-vast-cuda-mini"
 GHCR_NS=${GHCR_NAMESPACE:-eldadran}
@@ -76,10 +86,11 @@ if ./build.sh --target render >"$logdir/render-build.log" 2>&1 \
 else note "render: FAIL"; tail -5 "$logdir/render-build.log"; grep FAIL "$logdir/render.log" 2>/dev/null; fi
 
 # publish logic (needs the :local service and render images to retag)
-if docker image inspect "$NAME:local" >/dev/null 2>&1 && \
-   CFB_NO_BUILD=1 ./tests/publish-local.sh >"$logdir/publish.log" 2>&1; then
+if ! docker image inspect "$NAME:local" >/dev/null 2>&1; then
+    note "publish: skipped (no local CUDA image to retag; none is built on this machine)"
+elif CFB_NO_BUILD=1 ./tests/publish-local.sh >"$logdir/publish.log" 2>&1; then
     note "publish: PASS ($(tail -1 "$logdir/publish.log"))"
-else note "publish: FAIL or no local CUDA image"; grep -E 'FAIL|publish.sh' "$logdir/publish.log" 2>/dev/null | head; fi
+else note "publish: FAIL"; grep -E 'FAIL|publish.sh' "$logdir/publish.log" 2>/dev/null | head; fi
 
 # 5: CPU self-test code in a CUDA stand-in (any local CUDA image will do for the Python code)
 cuda_any=$(docker image inspect "$NAME:local" >/dev/null 2>&1 && echo "$NAME:local")
