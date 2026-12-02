@@ -18,11 +18,7 @@ lock_check() {  # lock_check IMAGE: the venv's versions equal requirements-base.
         || { bad "venv libraries differ from requirements-base.lock"; diff <(echo "$want") <(echo "$have"); }
 }
 
-echo "== same Blender, Python and libraries as the CUDA image (shared sha, shared lock file)"
-for k in BLENDER_VERSION BLENDER_SHA256; do
-    a=$(sed -n "s/^ARG $k=//p" Dockerfile | head -1); b=$(sed -n "s/^ARG $k=//p" Dockerfile.cpu | head -1)
-    [[ -n "$a" && "$a" == "$b" ]] && ok "$k equal in Dockerfile and Dockerfile.cpu ($a)" || bad "$k differs: '$a' vs '$b'"
-done
+echo "== same Blender, Python and libraries as the CUDA image (shared lock file; the Dockerfile sha check is in tests/static.sh)"
 v=$(run "$IMG" blender --version 2>/dev/null | head -1)
 [[ "$v" == "Blender 5.2"* ]] && ok "blender: $v" || bad "blender --version: $v"
 p=$(run "$IMG" python -c 'import sys,numpy,PIL,requests,boto3,yaml; print(sys.version.split()[0])')

@@ -25,7 +25,8 @@ tag=sha-$(git rev-parse --short=12 HEAD)
 # commit and make "rebuilds" with a label-only build, which runs nothing and still changes the digest.
 rebuild_local() {  # rebuild_local [target]: a new local build of the same commit
     if [[ "${CFB_NO_BUILD:-0}" == 1 ]]; then
-        for r in ${1:+$name}${1:-$name $name-render}; do
+        local list=("$name" "$name-render"); [[ "${1:-}" == service ]] && list=("$name")
+        for r in "${list[@]}"; do
             printf 'FROM %s\nLABEL cfb.test.rebuild=%s\n' "$r:$tag" "$RANDOM$RANDOM" \
                 | docker build -q --platform linux/amd64 -t "$r:$tag" - >/dev/null
         done
