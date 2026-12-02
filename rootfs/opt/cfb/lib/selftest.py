@@ -3,6 +3,8 @@
 1. Cycles on every GPU backend that has a device (OptiX, then CUDA), two renders each: the first
    includes loading the kernels, the second is warm.
 2. EEVEE: one still and a short H.264 preview video (Blender's own ffmpeg), on the GPU's OpenGL.
+--cpu (the CPU image's default): no GPU. Cycles on the CPU, Cycles + OpenImageDenoise, Workbench,
+EEVEE on software OpenGL (Mesa llvmpipe), the CPU model and the thread count Blender sees.
 Prints one JSON line "CFB_SELFTEST {...}". Exit 0 = pass, 1 = fail. No silent CPU fallback:
 without --allow-cpu, no GPU = fail, and EEVEE on a software renderer (llvmpipe) = fail.
 """
@@ -25,6 +27,7 @@ def parse_args():
                    help="auto = every GPU backend found (OptiX and CUDA)")
     p.add_argument("--require-optix", action="store_true", help="fail when no OptiX device is found")
     p.add_argument("--allow-cpu", action="store_true", help="pass on CPU / software GL (machines without a GPU)")
+    p.add_argument("--cpu", action="store_true", help="CPU image: Cycles CPU, OIDN, Workbench, EEVEE on software GL")
     p.add_argument("--no-eevee", action="store_true", help="skip the EEVEE still and video")
     p.add_argument("--size", type=int, default=256)
     p.add_argument("--samples", type=int, default=32)
@@ -103,6 +106,74 @@ def cycles(scene, backend, args, result):
     return entry["ok"]
 
 
+def cpu_info(scene):
+    """What the container sees: CPU model, threads, cgroup quota, memory, the threads Blender uses."""
+    info = {"logical_cpus": os.cpu_count()}
+    try:
+        info["affinity_cpus"] = len(os.sched_getaffinity(0))
+    except AttributeError:
+        pass
+    try:
+        with open("/proc/cpuinfo", encoding="utf-8") as fh:
+            text = fh.read()
+        names = [l.split(":", 1)[1].strip() for l in text.splitlines() if l.startswith("model name")]
+        flags = next((l.split(":", 1)[1].split() for l in text.splitlines() if l.startswith("flags")), [])
+        info["model"] = names[0] if names else ""
+        info["avx2"], info["avx512f"] = "avx2" in flags, "avx512f" in flags
+    except OSError:
+        pass
+    for key, path in (("cgroup_cpu_max", "/sys/fs/cgroup/cpu.max"), ("cgroup_memory_max", "/sys/fs/cgroup/memory.max")):
+        try:
+            with open(path, encoding="utf-8") as fh:
+                info[key] = fh.read().strip()
+        except OSError:
+            pass
+    try:
+        with open("/proc/meminfo", encoding="utf-8") as fh:
+            info["mem_total_gb"] = round(int(fh.readline().split()[1]) / 1e6, 1)
+    except (OSError, ValueError, IndexError):
+        pass
+    scene.render.threads_mode = "AUTO"
+    info["blender_threads"] = scene.render.threads
+    return info
+
+
+def oidn(scene, args, result):
+    """Cycles CPU render with the OpenImageDenoise denoiser (bundled with Blender)."""
+    entry = {"built_in": bool(getattr(bpy.app.build_options, "openimagedenoise", False))}
+    result["oidn"] = entry
+    scene.render.engine = "CYCLES"
+    scene.cycles.device = "CPU"
+    try:
+        scene.cycles.use_denoising = True
+        scene.cycles.denoiser = "OPENIMAGEDENOISE"
+        if hasattr(scene.cycles, "denoising_use_gpu"):
+            scene.cycles.denoising_use_gpu = False
+        entry["render_s"] = still(scene, os.path.join(args.output_dir, "cycles_cpu_oidn.png"))
+        entry["ok"] = entry["built_in"]
+        if not entry["built_in"]:
+            entry["error"] = "Blender reports no OpenImageDenoise support"
+    except Exception as exc:  # noqa: BLE001
+        entry["ok"], entry["error"] = False, f"OIDN render failed: {exc}"
+    finally:
+        scene.cycles.use_denoising = False
+    return entry["ok"]
+
+
+def workbench(scene, args, result):
+    entry = {}
+    result["workbench"] = entry
+    scene.render.engine = "BLENDER_WORKBENCH"
+    try:
+        path = os.path.join(args.output_dir, "workbench.png")
+        entry["first_render_s"] = still(scene, path)
+        entry["second_render_s"] = still(scene, path)
+        entry["ok"] = True
+    except Exception as exc:  # noqa: BLE001
+        entry["ok"], entry["error"] = False, f"Workbench failed: {exc}"
+    return entry["ok"]
+
+
 def eevee(scene, args, result):
     import gpu
     scene.render.engine = "BLENDER_EEVEE"
@@ -154,6 +225,11 @@ def main():
     result["resolution"], result["samples"] = [args.size, args.size], args.samples
     errors = []
 
+    if args.cpu:
+        # CPU image: no GPU expected. Software GL is the point here, not a failure.
+        args.allow_cpu, args.device = True, "CPU"
+        result["variant"] = "cpu"
+        result["cpu"] = cpu_info(scene)
     if args.device == "auto":
         backends = [b for b in cfb_gpu.BACKENDS if result["devices"].get(b)]
     elif args.device == "CPU":
@@ -178,6 +254,11 @@ def main():
     cpu_ok = any(e["backend"] == "CPU" and e["ok"] for e in result["cycles"])
     result["backend"] = gpu_ok[0] if gpu_ok else ("CPU" if cpu_ok else None)
 
+    if args.cpu:
+        if not oidn(scene, args, result):
+            errors.append(result["oidn"].get("error", "OIDN failed"))
+        if not workbench(scene, args, result):
+            errors.append(result["workbench"].get("error", "Workbench failed"))
     if not args.no_eevee and not eevee(scene, args, result):
         errors.append(result["eevee"].get("error", "EEVEE failed"))
 

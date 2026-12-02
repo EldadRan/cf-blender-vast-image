@@ -50,7 +50,7 @@ BLENDER_VERSION=$(sed -n 's/^ARG BLENDER_VERSION=//p' Dockerfile | head -1)
 commit=$(git rev-parse --short=12 HEAD)
 name="cf-blender-${BLENDER_VERSION}-vast-cuda-mini"
 sha_tag="sha-$commit"
-repos=("$name" "$name-render")
+repos=("$name" "$name-render" "cf-blender-${BLENDER_VERSION}-cpu")
 
 # tag_digest REF: the manifest digest; empty when the tag does not exist; any other error fails
 tag_digest() {

@@ -1,5 +1,6 @@
 name: cf-blender-5.2.5-vast-cuda-mini
-# Builds both targets, runs the no-GPU container tests, then publishes the tested build:
+# Builds the CUDA image (service + render targets) and the CPU image (Dockerfile.cpu), runs the
+# no-GPU container tests of both, then publishes the tested build:
 #   GHCR (on a push to main or a manual run with publish=true)
 #     namespace: variable GHCR_NAMESPACE, default the repository owner
 #     login:     secret GHCR_TOKEN if set, else the built-in GITHUB_TOKEN (packages: write)
@@ -75,7 +76,10 @@ jobs:
           echo "mode=$mode" >> "$GITHUB_OUTPUT"
       - name: Free disk space (the base image is ~6 GB unpacked)
         if: steps.published.outputs.mode != 'existing'
-        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/powershell /usr/share/swift /usr/local/.ghcup /opt/az /usr/local/share/boost
+          df -h / | tail -1
       - uses: docker/setup-buildx-action@v3
         if: steps.published.outputs.mode != 'existing'
       - name: Build
@@ -84,6 +88,11 @@ jobs:
       - name: Test (no GPU)
         if: steps.published.outputs.mode != 'existing'
         run: ./tests/run.sh
+      - name: Test CPU image
+        if: steps.published.outputs.mode != 'existing'
+        run: |
+          ./tests/run-cpu.sh | tee run-cpu.log
+          { echo '### CPU image self-test (runner CPU)'; echo '~~~'; sed -n '/== self-test/,/== start command/p' run-cpu.log | head -60; echo '~~~'; } >> "$GITHUB_STEP_SUMMARY"
       - name: Publish (same digest on every registry used)
         if: env.PUBLISH == 'true'
         env:

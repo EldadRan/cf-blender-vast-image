@@ -48,6 +48,25 @@ error names it. (`libXt`/`libOpenGL` are missing too, but only MaterialX's GLSL 
 Other Ubuntu 24.04 bases work (`/venv/main` is created when missing; without Vast's boot the entrypoint
 runs standalone).
 
+## CPU image (no GPU, e.g. Railway)
+
+`Dockerfile.cpu` builds `cf-blender-5.2.5-cpu` with the same Blender 5.2.5, the same `/venv/main` (Python
+3.11) and libraries, and the same cfb scripts as the CUDA image, on `python:3.11.18-slim-trixie`. It has no
+CUDA, no Vast base, no supervisor and no sshd.
+
+- Rendering: Cycles on the CPU, with OpenImageDenoise (bundled with Blender). EEVEE and Workbench run on
+  software OpenGL: Mesa llvmpipe through EGL, with no display.
+- Start-up: hosts such as Railway only take a start command, so the image sets `CFB_PREPARE_COMMANDS=1`.
+  With `CODE_REPO`/`CODE_REF` (and `CODE_TOKEN`) or `CODE_URL`/`CODE_SHA256` set, the start command runs
+  *after* the fetch and install. It runs in the project directory with the venv active and without the token.
+  A failed fetch exits non-zero and the command does not run. Without a start command, `SERVICE_CMD` runs as
+  in the CUDA image (restarts and status file included).
+- Self-test: `cfb-selftest` (CPU mode by default here) prints the CPU model, the logical, affinity and Blender
+  thread counts, the cgroup CPU and memory limits, AVX2/AVX-512, and timings for Cycles CPU, Cycles + OIDN,
+  Workbench, EEVEE (software GL renderer named) and a short EEVEE H.264 preview video.
+- Tests: `tests/run-cpu.sh`. Among other things it checks that the Blender version and sha and the venv's Python
+  and library versions equal the CUDA image's.
+
 ## Publishing (CI)
 
 `.github/workflows/build.yml` builds, runs the tests, and then publishes **the tested build** (on a

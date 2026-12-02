@@ -6,22 +6,34 @@
 #   docker run IMAGE cfb-selftest   -> run that command instead (any command works)
 #   docker run IMAGE --flag ...     -> "$CFB_DEFAULT_CMD --flag ..." (render target: cfb-render)
 #   CFB_MINIMAL_SERVICES=1          -> Vast boot without its UI/sync services (see cfb-lib.sh)
+#   CFB_PREPARE_COMMANDS=1 + CODE_* -> "docker run IMAGE CMD...": fetch + install first, then exec
+#                                      CMD in the project directory with the venv active (for hosts
+#                                      such as Railway that only take a start command; the CPU
+#                                      image sets it)
 set -uo pipefail
 set +x
 source /opt/cfb/lib/cfb-lib.sh
 
-if [[ $# -gt 0 || -n "${CFB_DEFAULT_CMD:-}" ]]; then
-    # a given command (self-test, render job, shell) never needs the code token
-    unset CODE_TOKEN CODE_TOKEN_USER CODE_TOKEN_SCHEME
+# A given command normally runs at once, without fetching code. With CFB_PREPARE_COMMANDS=1 and a
+# code source it runs after the fetch + install instead (see the end of this script).
+run_cmd=0
+if [[ $# -gt 0 && "${CFB_PREPARE_COMMANDS:-0}" == 1 && -n "${CODE_REPO:-}${CODE_URL:-}" ]]; then
+    run_cmd=1
 fi
-if [[ $# -gt 0 ]]; then
-    if [[ "$1" == -* && -n "${CFB_DEFAULT_CMD:-}" ]]; then
-        exec "$CFB_DEFAULT_CMD" "$@"
+if (( ! run_cmd )); then
+    if [[ $# -gt 0 || -n "${CFB_DEFAULT_CMD:-}" ]]; then
+        # a given command (self-test, render job, shell) never needs the code token
+        unset CODE_TOKEN CODE_TOKEN_USER CODE_TOKEN_SCHEME
     fi
-    exec "$@"
-fi
-if [[ -n "${CFB_DEFAULT_CMD:-}" ]]; then
-    exec "$CFB_DEFAULT_CMD"
+    if [[ $# -gt 0 ]]; then
+        if [[ "$1" == -* && -n "${CFB_DEFAULT_CMD:-}" ]]; then
+            exec "$CFB_DEFAULT_CMD" "$@"
+        fi
+        exec "$@"
+    fi
+    if [[ -n "${CFB_DEFAULT_CMD:-}" ]]; then
+        exec "$CFB_DEFAULT_CMD"
+    fi
 fi
 
 # The token must not stay in this process's /proc/<pid>/environ (unset does not change that,
@@ -32,7 +44,7 @@ if [[ -n "${CODE_TOKEN:-}" ]]; then
     _t=$CODE_TOKEN
     unset CODE_TOKEN
     export CFB_TOKEN_FD=3
-    exec "$0" 3< <(printf '%s' "$_t")
+    exec "$0" "$@" 3< <(printf '%s' "$_t")
 fi
 _code_token=""
 if [[ "${CFB_TOKEN_FD:-}" == 3 ]]; then
@@ -66,7 +78,7 @@ if [[ $prepare_rc -ne 0 && "$(cfb_status_state)" != failed ]]; then
     cfb_status failed "cfb-prepare exited with code $prepare_rc"
 fi
 
-if [[ "${CFB_STANDALONE:-0}" != 1 && -x /opt/instance-tools/bin/entrypoint.sh ]]; then
+if (( ! run_cmd )) && [[ "${CFB_STANDALONE:-0}" != 1 && -x /opt/instance-tools/bin/entrypoint.sh ]]; then
     # Vast boot: SSH, portal, supervisor; supervisor runs cfb-run (conf.d/cfb-service.conf).
     # After a failed prepare the instance still boots so it can be inspected; cfb-run won't start.
     boot_args=()
@@ -74,4 +86,13 @@ if [[ "${CFB_STANDALONE:-0}" != 1 && -x /opt/instance-tools/bin/entrypoint.sh ]]
     exec /opt/instance-tools/bin/entrypoint.sh "${boot_args[@]}"
 fi
 [[ $prepare_rc -eq 0 ]] || exit "$prepare_rc"
+if (( run_cmd )); then
+    # the start command replaces SERVICE_CMD: no restarts here, the host (e.g. Railway) restarts
+    cd "$(cat "${CFB_STATE_DIR}/project_dir" 2>/dev/null || echo "$CFB_CODE_DIR")" 2>/dev/null || cd /
+    # shellcheck disable=SC1091
+    source "${CFB_VENV}/bin/activate"
+    CFB_STATUS_PID=$$
+    cfb_status running "command started: $1"
+    exec "$@"
+fi
 exec /opt/cfb/bin/cfb-run
