@@ -1,7 +1,8 @@
 name: _image (reusable)
 # Build, test and (when asked) publish ONE image. Called by image-cuda.yml, image-cuda-render.yml
-# and image-cpu.yml, each with its own triggers and paths, so images never rebuild or republish
-# each other and one failing never blocks another.
+# and image-cpu.yml, each with its own triggers and paths (tests/inputs.sh), so images never rebuild
+# or republish each other and one failing never blocks another. Tests that tests/local.sh already
+# passed on the same inputs are skipped (tests/local-passed).
 #   GHCR: namespace variable GHCR_NAMESPACE (default the repository owner); login secret
 #     GHCR_TOKEN if set, else the built-in GITHUB_TOKEN (packages: write)
 #   Docker Hub: only when variable DOCKERHUB_NAMESPACE and secrets DOCKERHUB_USER and
@@ -66,6 +67,21 @@ jobs:
           else mode=build
           fi
           echo "mode=$mode" >> "$GITHUB_OUTPUT"
+      - name: Passed locally?
+        id: local
+        if: steps.published.outputs.mode != 'existing'
+        run: |
+          # tests/local.sh records "<image> <fingerprint> <test>" for tests it ran locally on these
+          # exact inputs (tests/inputs.sh); those are not run again here.
+          source tests/inputs.sh
+          fp=$(fingerprint "$IMAGE_KEY")
+          if grep -q "^$IMAGE_KEY $fp " tests/local-passed 2>/dev/null; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "$IMAGE_KEY: $(test_script "$IMAGE_KEY") passed locally on identical inputs (fingerprint $fp); not run again" | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            echo "$IMAGE_KEY: no local pass for fingerprint $fp; testing here" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
       - name: Free disk space
         if: steps.published.outputs.mode != 'existing'
         run: |
@@ -78,7 +94,7 @@ jobs:
         if: steps.published.outputs.mode != 'existing'
         run: ./build.sh --target "${{ inputs.target }}" --sizes
       - name: Test (no GPU)
-        if: steps.published.outputs.mode != 'existing'
+        if: steps.published.outputs.mode != 'existing' && steps.local.outputs.skip != 'true'
         run: |
           "./${{ inputs.test }}" | tee test.log
           if [[ "$IMAGE_KEY" == cpu ]]; then

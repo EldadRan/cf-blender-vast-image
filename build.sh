@@ -3,7 +3,8 @@
 #
 #   ./build.sh                       # all targets, named by content and base:
 #                                    #   cf-blender-<blender>-vast-cuda-mini:sha-<commit>   (+ :local)
-#                                    #   cf-blender-<blender>-vast-cuda-mini-render:sha-<commit> (+ :local)
+#                                    #   cf-blender-<blender>-vast-cuda-mini-render:sha-<commit> (+ :local; Dockerfile.render,
+#                                    #     FROM the pinned published base digest: no rebuild of the base)
 #                                    #   cf-blender-<blender>-cpu:sha-<commit>   (+ :local; Dockerfile.cpu)
 #   ./build.sh --target service      # one target (service | render | cpu)
 #   ./build.sh --base IMAGE          # another base image for the CUDA targets (see README "Base image")
@@ -17,7 +18,7 @@ cd "$(dirname "$0")"
 
 BLENDER_VERSION=$(sed -n 's/^ARG BLENDER_VERSION=//p' Dockerfile | head -1)
 name="cf-blender-${BLENDER_VERSION}-vast-cuda-mini"
-targets=(service render cpu)   # "default" = service, for a plain docker build of Dockerfile
+targets=(service render cpu)
 commit=$(git rev-parse --short=12 HEAD 2>/dev/null || echo unknown)
 [[ -z "$(git status --porcelain --untracked-files=no 2>/dev/null)" ]] || commit="$commit-dirty"
 base_args=()
@@ -38,7 +39,7 @@ build_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 for t in "${targets[@]}"; do
     file=Dockerfile; extra=(${base_args[@]+"${base_args[@]}"})
     case "$t" in
-        render) repo="$name-render" ;;
+        render) repo="$name-render"; file=Dockerfile.render; extra=() ;;
         cpu)    repo="cf-blender-${BLENDER_VERSION}-cpu"; file=Dockerfile.cpu; extra=() ;;
         *)      repo="$name" ;;
     esac

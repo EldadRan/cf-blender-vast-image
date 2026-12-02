@@ -75,8 +75,8 @@ ENV CFB_VARIANT=cpu \
     PATH=/opt/cfb/bin:/venv/main/bin:${PATH}
 
 COPY rootfs/ /
-RUN chmod 0755 /opt/cfb/bin/* /opt/blender-setup/gpu.py && mkdir -p /var/lib/cfb /opt/service \
- && rm -rf /etc/supervisor
+COPY rootfs-cpu/ /
+RUN chmod 0755 /opt/cfb/bin/* && mkdir -p /var/lib/cfb /opt/service
 
 ARG BLENDER_SHA256=6a93f1316ea794dec3027129fbc05f48b368184be25a8f993dd0301a6020a204
 ARG IMAGE_TAG=dev

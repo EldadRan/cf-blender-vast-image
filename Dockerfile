@@ -82,6 +82,7 @@ ENV NVIDIA_VISIBLE_DEVICES=all \
 
 # 5. cfb scripts and /opt/blender-setup/gpu.py (small; late so edits rebuild fast).
 COPY rootfs/ /
+COPY rootfs-cuda/ /
 RUN chmod 0755 /opt/cfb/bin/* /opt/blender-setup/gpu.py && mkdir -p /var/lib/cfb /opt/service
 
 # 6. Build identity, last: changes every build, costs no layer.
@@ -103,11 +104,3 @@ LABEL org.opencontainers.image.title="cf-blender" \
 
 ENTRYPOINT ["/opt/cfb/bin/cfb-entry"]
 CMD []
-
-# ---------------------------------------------------------------- render-job image
-# Same layers plus one ENV: `docker run IMAGE --blend scene.blend --spec job.json` renders and exits.
-FROM service AS render
-ENV CFB_DEFAULT_CMD=cfb-render
-
-# ---------------------------------------------------------------- default for a plain "docker build"
-FROM service AS default

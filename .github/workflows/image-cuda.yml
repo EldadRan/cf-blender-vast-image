@@ -4,27 +4,25 @@ name: image cf-blender-5.2.5-vast-cuda-mini
 on:
   push:
     branches: [main]
-    paths:
+    paths:   # = tests/inputs.sh "service" (checked by tests/static.sh)
       - 'Dockerfile'
       - 'rootfs/**'
+      - 'rootfs-cuda/**'
       - 'requirements-base.txt'
       - 'requirements-base.lock'
       - 'build.sh'
-      - 'publish.sh'
       - '.dockerignore'
-      - '.github/workflows/_image.yml'
       - 'tests/run.sh'
       - '.github/workflows/image-cuda.yml'
   pull_request:
-    paths:
+    paths:   # = tests/inputs.sh "service" (checked by tests/static.sh)
       - 'Dockerfile'
       - 'rootfs/**'
+      - 'rootfs-cuda/**'
       - 'requirements-base.txt'
       - 'requirements-base.lock'
       - 'build.sh'
-      - 'publish.sh'
       - '.dockerignore'
-      - '.github/workflows/_image.yml'
       - 'tests/run.sh'
       - '.github/workflows/image-cuda.yml'
   workflow_dispatch:

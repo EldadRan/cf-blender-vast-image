@@ -4,29 +4,25 @@ name: image cf-blender-5.2.5-cpu
 on:
   push:
     branches: [main]
-    paths:
+    paths:   # = tests/inputs.sh "cpu" (checked by tests/static.sh)
       - 'Dockerfile.cpu'
       - 'rootfs/**'
-      - '!rootfs/etc/supervisor/**'
+      - 'rootfs-cpu/**'
       - 'requirements-base.txt'
       - 'requirements-base.lock'
       - 'build.sh'
-      - 'publish.sh'
       - '.dockerignore'
-      - '.github/workflows/_image.yml'
       - 'tests/run-cpu.sh'
       - '.github/workflows/image-cpu.yml'
   pull_request:
-    paths:
+    paths:   # = tests/inputs.sh "cpu" (checked by tests/static.sh)
       - 'Dockerfile.cpu'
       - 'rootfs/**'
-      - '!rootfs/etc/supervisor/**'
+      - 'rootfs-cpu/**'
       - 'requirements-base.txt'
       - 'requirements-base.lock'
       - 'build.sh'
-      - 'publish.sh'
       - '.dockerignore'
-      - '.github/workflows/_image.yml'
       - 'tests/run-cpu.sh'
       - '.github/workflows/image-cpu.yml'
   workflow_dispatch:
