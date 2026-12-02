@@ -91,6 +91,8 @@ if (( run_cmd )); then
     cd "$(cat "${CFB_STATE_DIR}/project_dir" 2>/dev/null || echo "$CFB_CODE_DIR")" 2>/dev/null || cd /
     # shellcheck disable=SC1091
     source "${CFB_VENV}/bin/activate"
+    # shellcheck disable=SC1091
+    [[ -f "${CFB_STATE_DIR}/code_info" ]] && source "${CFB_STATE_DIR}/code_info"   # ref/commit from cfb-prepare
     CFB_STATUS_PID=$$
     cfb_status running "command started: $1"
     exec "$@"

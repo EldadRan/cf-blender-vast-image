@@ -25,9 +25,17 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 RUN set -eu; \
     series="${BLENDER_VERSION%.*}"; \
     file="blender-${BLENDER_VERSION}-linux-x64.tar.xz"; \
-    curl -fsSL --proto '=https' --retry 3 -o "/tmp/${file}" \
-        "https://download.blender.org/release/Blender${series}/${file}"; \
-    echo "${BLENDER_SHA256}  /tmp/${file}" | sha256sum -c -; \
+    ok=0; \
+    for base in https://download.blender.org/release https://mirrors.ocf.berkeley.edu/blender/release \
+                https://mirror.clarkson.edu/blender/release https://ftp.nluug.nl/pub/graphics/blender/release; do \
+        if curl -fsSL --proto '=https' --retry 3 --retry-all-errors --retry-delay 5 -o "/tmp/${file}" \
+                "${base}/Blender${series}/${file}" \
+           && echo "${BLENDER_SHA256}  /tmp/${file}" | sha256sum -c -; then \
+            ok=1; echo "blender from ${base}"; break; \
+        fi; \
+        echo "download from ${base} failed; trying the next official mirror" >&2; rm -f "/tmp/${file}"; \
+    done; \
+    [ "$ok" = 1 ] || { echo "Blender download failed on every mirror" >&2; exit 1; }; \
     mkdir -p /opt/blender; \
     tar -xJf "/tmp/${file}" -C /opt/blender --strip-components=1; \
     rm "/tmp/${file}"

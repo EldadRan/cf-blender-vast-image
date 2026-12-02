@@ -140,7 +140,11 @@ def cpu_info(scene):
 
 def oidn(scene, args, result):
     """Cycles CPU render with the OpenImageDenoise denoiser (bundled with Blender)."""
-    entry = {"built_in": bool(getattr(bpy.app.build_options, "openimagedenoise", False))}
+    # Cycles lists OPENIMAGEDENOISE as a denoiser only when Blender was built with OIDN
+    denoisers = [i.identifier for i in bpy.types.CyclesRenderSettings.bl_rna.properties["denoiser"].enum_items]
+    libs = sorted(f for f in os.listdir(os.path.join(os.path.dirname(bpy.app.binary_path), "lib"))
+                  if f.startswith("libOpenImageDenoise")) if bpy.app.binary_path else []
+    entry = {"built_in": "OPENIMAGEDENOISE" in denoisers, "denoisers": denoisers, "libs": libs[:4]}
     result["oidn"] = entry
     scene.render.engine = "CYCLES"
     scene.cycles.device = "CPU"

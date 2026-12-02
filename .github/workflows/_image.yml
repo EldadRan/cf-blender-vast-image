@@ -19,6 +19,9 @@ on:
 jobs:
   image:
     runs-on: ubuntu-24.04
+    defaults:
+      run:
+        shell: bash   # = bash -eo pipefail: a failing test piped into tee fails the step
     permissions:
       contents: read
       packages: write
