@@ -25,7 +25,7 @@ Services that need Blender on a CPU host build their own image.
     ./build.sh                 # linux/amd64: cf-blender-5.2.5-render:sha-<commit> and :local
     ./build.sh --sizes         # also print the size of each layer
     ./build.sh --base IMAGE    # another base image (add --build-arg VENV_PYTHON=... if its venv differs)
-    ./tests/run.sh             # container tests, no GPU needed (31 checks)
+    ./tests/run.sh             # container tests, no GPU needed (32 checks)
     ./tests/local.sh           # everything this machine can run, recorded for CI (below)
 
 build.sh never pushes. Publishing is `publish.sh`'s job, run by CI.
