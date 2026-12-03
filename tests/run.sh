@@ -178,6 +178,11 @@ def job(blend, walk=True, attempt=7):   # attempt at the job's top level, as Pil
     return j
 out = {}
 r = handler.handler(job("scene.blend")); out["ok"] = r
+if r.get("status") == "ok":
+    out["checks"] = []
+    for f in r["files"]:
+        body = admin.get_object(Bucket="cf-working", Key=f["key"])["Body"].read()
+        out["checks"].append(hashlib.sha256(body).hexdigest() == f["sha256"] and len(body) == f["bytes"])
 # each frame is stored before the next one is rendered (VMW's progress shows it)
 seq = [("u", e.get("file")) if e.get("phase") == "upload" and e.get("file") else ("r", e.get("frame")) for e in events if "file" in e or "frame" in e]
 out["streamed"] = seq.index(("u", "frames/f_0002.png")) < seq.index(("r", 3)) if ("u", "frames/f_0002.png") in seq and ("r", 3) in seq else seq
@@ -191,11 +196,6 @@ class Expired:
 real = handler.s3_client; handler.s3_client = lambda o: Expired()
 out["expired"] = handler.handler(job("scene.blend", walk=False))
 handler.s3_client = real
-if r.get("status") == "ok":
-    out["checks"] = []
-    for f in r["files"]:
-        body = admin.get_object(Bucket="cf-working", Key=f["key"])["Body"].read()
-        out["checks"].append(hashlib.sha256(body).hexdigest() == f["sha256"] and len(body) == f["bytes"])
 out["zstd"] = handler.handler(job("scene_z.blend", walk=False, attempt=8))["status"]
 out["old"] = handler.handler(job("old.blend", walk=False))
 out["missing"] = handler.handler(job("nope.blend", walk=False))
