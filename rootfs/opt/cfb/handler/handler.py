@@ -9,8 +9,9 @@ input (fields read by name; anything else is ignored):
     output   {"prefix": "cf/.../<request id>/", "bucket": "...", "endpoint": "https://<account>.r2.cloudflarestorage.com",
               "access_key_id": "...", "secret_access_key": "...", "session_token": "...", "region": "auto"}
              CF's write-only credential, scoped to the prefix (PutObject + the multipart actions)
-    attempt  optional attempt number (job["attempt"] works too); without one the folder is named
-             after the Vast instance (CONTAINER_ID): VMW rents a new instance for every attempt
+    attempt  optional attempt number; job["attempt"] (top level, set by Pilot: 1, 2, ...) comes
+             first. Without either, the folder is named after the Vast instance (CONTAINER_ID):
+             Pilot rents a new instance for every attempt
 Steps: download the .blend (and walk, spec), refuse a .blend saved by another Blender major.minor,
 run cfb-render, upload every output under <prefix>/attempt-<n>/ (multipart above
 CFB_MULTIPART_THRESHOLD bytes, default 64 MiB), return the files with sizes and sha256, the
@@ -115,7 +116,7 @@ def _proc1_env(name):
 
 
 def attempt_name(job, inp):
-    for v in (inp.get("attempt"), job.get("attempt")):
+    for v in (job.get("attempt"), inp.get("attempt")):   # Pilot sends job["attempt"] (1, 2, ...)
         if isinstance(v, int) and not isinstance(v, bool) and v >= 1:
             return f"attempt-{v}"
     cid = _proc1_env("CONTAINER_ID")

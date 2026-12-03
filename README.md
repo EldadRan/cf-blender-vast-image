@@ -77,8 +77,8 @@ any other command runs as given.
 | `blend` | signed GET (https) of the packed .blend (zstd or gzip compression is fine) |
 | `walk` | optional: signed GET of a walk JSON (below) |
 | `spec` | the render spec (an object, or a signed GET of one); see "Render jobs" |
-| `output` | `{"prefix", "bucket", "endpoint", "access_key_id", "secret_access_key", "session_token", "region"}`: CF's write-only credential scoped to the prefix (PutObject and the four multipart actions); `region` defaults to `auto` |
-| `attempt` | optional attempt number (`job["attempt"]` works too) |
+| `output` | `{"prefix", "bucket", "endpoint", "access_key_id", "secret_access_key", "session_token", "region"}`: CF's write-only credential scoped to the prefix (PutObject and the four multipart actions), `region` `auto`; it lives for the start window + the execution timeout + 30 min |
+| `attempt` | optional attempt number; `job["attempt"]` (top level of the job, set by Pilot: 1, 2, ...) wins |
 
 Steps: download the .blend (and walk, spec) → read the Blender version from the .blend header and
 **refuse a .blend saved by another major.minor** than the image's (checked again by Blender after
@@ -94,8 +94,8 @@ default 64 MiB) → return:
      "timings": {"download_s": ..., "render_s": ..., "upload_s": ..., "total_s": ...},
      "phase_seconds": {... the same ...}, "execution_ms": ..., "image": "<IMAGE_TAG>", "blender": "5.2.5"}
 
-`attempt-<n>`: the input's or the job's `attempt` when given; VMW does not send one today, so the folder is
-named after the Vast instance (`attempt-<CONTAINER_ID>`, unique per attempt; a random id without one).
+`attempt-<n>`: `job["attempt"]` (Pilot sends it), else `input.attempt`, else the Vast instance
+(`attempt-<CONTAINER_ID>`, unique per rental; a random id without one).
 
 `"status": "refused"` (with `error`) means the input is wrong and another host would refuse it too: a
 missing or malformed field, a link that answers 4xx, a .blend of another Blender version, a bad spec or walk

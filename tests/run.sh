@@ -161,15 +161,16 @@ ep, secret = cfg["endpoint"], cfg["secret"]
 admin = boto3.client("s3", endpoint_url=ep, aws_access_key_id="admin", aws_secret_access_key="admin", region_name="us-east-1")
 try: admin.create_bucket(Bucket="cf-working")
 except Exception: pass
-def job(blend, walk=True, attempt=7):
+def job(blend, walk=True, attempt=7):   # attempt at the job's top level, as Pilot sends it
     inp = {"blend": f"{cfg['srv']}/{blend}?X-Amz-Signature={secret}",
            "spec": {"engine": "CYCLES", "device": "CPU", "resolution": [48, 32], "samples": 1, "frame_start": 2, "frame_end": 3,
                     "output": {"path": "frames/f_####", "format": "PNG"}},
            "output": {"prefix": "cf/org/app/2026/12/03/req1/", "bucket": "cf-working", "endpoint": ep,
                       "access_key_id": "AK" + secret, "secret_access_key": "SK" + secret, "session_token": "ST" + secret}}
     if walk: inp["walk"] = f"{cfg['srv']}/walk.json?X-Amz-Signature={secret}"
-    if attempt: inp["attempt"] = attempt
-    return {"id": "req1", "input": inp}
+    j = {"id": "req1", "input": inp}
+    if attempt: j["attempt"] = attempt; inp["attempt"] = 99   # job["attempt"] must win
+    return j
 out = {}
 r = handler.handler(job("scene.blend")); out["ok"] = r
 if r.get("status") == "ok":
