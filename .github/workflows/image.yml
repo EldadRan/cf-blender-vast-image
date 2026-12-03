@@ -1,22 +1,45 @@
-name: _image (reusable)
-# Build, test and (when asked) publish ONE image. Called by image-cuda.yml, image-cuda-render.yml
-# and image-cpu.yml, each with its own triggers and paths (tests/inputs.sh), so images never rebuild
-# or republish each other and one failing never blocks another. Tests that tests/local.sh already
-# passed on the same inputs are skipped (tests/local-passed).
+name: image cf-blender-5.2.5-render
+# Build, test and (when asked) publish the render image (Dockerfile). Runs on a push to main or a
+# pull request that changes one of its inputs below (tests/inputs.sh), or by hand. Tests that
+# tests/local.sh already passed on the same inputs are skipped (tests/local-passed).
 #   GHCR: namespace variable GHCR_NAMESPACE (default the repository owner); login secret
 #     GHCR_TOKEN if set, else the built-in GITHUB_TOKEN (packages: write)
 #   Docker Hub: only when variable DOCKERHUB_NAMESPACE and secrets DOCKERHUB_USER and
 #     DOCKERHUB_TOKEN are all set; otherwise a "Docker Hub skipped" note, not a failure
-# Stable tags: if this image's sha-<commit> is already on GHCR, the build and tests are skipped and
-# the existing digest is copied; only rebuild=true builds the same commit again and moves the tags.
+# Stable tags: if sha-<commit> is already on GHCR, the build and tests are skipped and the
+# existing digest is copied; only rebuild=true builds the same commit again and moves the tags.
 on:
-  workflow_call:
+  push:
+    branches: [main]
+    paths:   # = tests/inputs.sh (checked by tests/static.sh)
+      - 'Dockerfile'
+      - 'rootfs/**'
+      - 'requirements-base.txt'
+      - 'requirements-base.lock'
+      - 'build.sh'
+      - '.dockerignore'
+      - 'tests/run.sh'
+      - '.github/workflows/image.yml'
+  pull_request:
+    paths:   # = tests/inputs.sh (checked by tests/static.sh)
+      - 'Dockerfile'
+      - 'rootfs/**'
+      - 'requirements-base.txt'
+      - 'requirements-base.lock'
+      - 'build.sh'
+      - '.dockerignore'
+      - 'tests/run.sh'
+      - '.github/workflows/image.yml'
+  workflow_dispatch:
     inputs:
-      image:   {type: string, required: true, description: "service | render | cpu (publish.sh --image)"}
-      target:  {type: string, required: true, description: "build.sh --target"}
-      test:    {type: string, required: true, description: "test script for this image"}
-      publish: {type: boolean, default: false}
-      rebuild: {type: boolean, default: false}
+      publish:
+        description: Publish (copies the existing digest if this commit is already on GHCR)
+        type: boolean
+        default: false
+      rebuild:
+        description: Rebuild and re-publish even if this commit is already published (moves its tags)
+        type: boolean
+        default: false
 jobs:
   image:
     runs-on: ubuntu-24.04
@@ -27,12 +50,11 @@ jobs:
       contents: read
       packages: write
     concurrency:
-      group: image-${{ inputs.image }}-${{ github.ref }}
+      group: image-${{ github.ref }}
       cancel-in-progress: false
     env:
-      PUBLISH: ${{ inputs.publish || inputs.rebuild }}
-      REBUILD: ${{ inputs.rebuild }}
-      IMAGE_KEY: ${{ inputs.image }}
+      PUBLISH: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && (inputs.publish || inputs.rebuild)) }}
+      REBUILD: ${{ github.event_name == 'workflow_dispatch' && inputs.rebuild }}
       GHCR_NAMESPACE: ${{ vars.GHCR_NAMESPACE || github.repository_owner }}
       DOCKERHUB_NAMESPACE: ${{ vars.DOCKERHUB_NAMESPACE }}
       HUB_READY: ${{ vars.DOCKERHUB_NAMESPACE != '' && secrets.DOCKERHUB_USER != '' && secrets.DOCKERHUB_TOKEN != '' }}
@@ -60,8 +82,8 @@ jobs:
         id: published
         if: env.PUBLISH == 'true'
         run: |
-          state=$(./publish.sh --check-published --ghcr-namespace "$GHCR_NAMESPACE" --image "$IMAGE_KEY")
-          echo "$IMAGE_KEY sha-$(git rev-parse --short=12 HEAD) on GHCR: $state (rebuild=$REBUILD)" | tee -a "$GITHUB_STEP_SUMMARY"
+          state=$(./publish.sh --check-published --ghcr-namespace "$GHCR_NAMESPACE")
+          echo "sha-$(git rev-parse --short=12 HEAD) on GHCR: $state (rebuild=$REBUILD)" | tee -a "$GITHUB_STEP_SUMMARY"
           if [[ "$REBUILD" == true ]]; then mode=rebuild
           elif [[ "$state" == yes ]]; then mode=existing
           else mode=build
@@ -71,16 +93,16 @@ jobs:
         id: local
         if: steps.published.outputs.mode != 'existing'
         run: |
-          # tests/local.sh records "<image> <fingerprint> <test>" for tests it ran locally on these
-          # exact inputs (tests/inputs.sh); those are not run again here.
+          # tests/local.sh records "render <fingerprint> <test>" when tests/run.sh passed locally on
+          # these exact inputs (tests/inputs.sh); it is not run again here.
           source tests/inputs.sh
-          fp=$(fingerprint "$IMAGE_KEY")
-          if grep -q "^$IMAGE_KEY $fp " tests/local-passed 2>/dev/null; then
+          fp=$(fingerprint)
+          if grep -q "^render $fp " tests/local-passed 2>/dev/null; then
             echo "skip=true" >> "$GITHUB_OUTPUT"
-            echo "$IMAGE_KEY: $(test_script "$IMAGE_KEY") passed locally on identical inputs (fingerprint $fp); not run again" | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "$(test_script) passed locally on identical inputs (fingerprint $fp); not run again" | tee -a "$GITHUB_STEP_SUMMARY"
           else
             echo "skip=false" >> "$GITHUB_OUTPUT"
-            echo "$IMAGE_KEY: no local pass for fingerprint $fp; testing here" | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "no local pass for fingerprint $fp; testing here" | tee -a "$GITHUB_STEP_SUMMARY"
           fi
       - name: Free disk space
         if: steps.published.outputs.mode != 'existing'
@@ -92,20 +114,16 @@ jobs:
         if: steps.published.outputs.mode != 'existing'
       - name: Build
         if: steps.published.outputs.mode != 'existing'
-        run: ./build.sh --target "${{ inputs.target }}" --sizes
+        run: ./build.sh --sizes
       - name: Test (no GPU)
         if: steps.published.outputs.mode != 'existing' && steps.local.outputs.skip != 'true'
-        run: |
-          "./${{ inputs.test }}" | tee test.log
-          if [[ "$IMAGE_KEY" == cpu ]]; then
-            { echo '### CPU image self-test (runner CPU)'; echo '~~~'; sed -n '/== self-test/,/== start command/p' test.log | head -60; echo '~~~'; } >> "$GITHUB_STEP_SUMMARY"
-          fi
-      - name: Publish (this image only; same digest on every registry used)
+        run: ./tests/run.sh | tee test.log
+      - name: Publish (same digest on every registry used)
         if: env.PUBLISH == 'true'
         env:
           MODE: ${{ steps.published.outputs.mode }}
         run: |
-          args=(--ghcr-namespace "$GHCR_NAMESPACE" --image "$IMAGE_KEY")
+          args=(--ghcr-namespace "$GHCR_NAMESPACE")
           [[ "$MODE" == existing ]] && args+=(--from-existing)
           [[ "$MODE" == rebuild ]] && args+=(--rebuild)
           if [[ "$HUB_READY" == true ]]; then
@@ -115,12 +133,12 @@ jobs:
           fi
           echo "Publish mode: $MODE" >> "$GITHUB_STEP_SUMMARY"
           ./publish.sh "${args[@]}" | tee publish.log
-          { echo "### Published digest ($IMAGE_KEY)"; echo '~~~'; cat digests.json; echo '~~~'; } >> "$GITHUB_STEP_SUMMARY"
+          { echo "### Published digest"; echo '~~~'; cat digests.json; echo '~~~'; } >> "$GITHUB_STEP_SUMMARY"
       - name: Keep the digest
         if: env.PUBLISH == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: digests-${{ inputs.image }}
+          name: digests
           path: digests.json
       - name: Publishing skipped
         if: env.PUBLISH != 'true'

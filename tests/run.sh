@@ -1,41 +1,40 @@
 #!/usr/bin/env bash
-# Container tests for the CUDA base image that need no GPU: ./tests/run.sh [IMAGE]
-# (the render image has tests/run-render.sh, the CPU image tests/run-cpu.sh)
-# Uses the network (github.com, pypi) but no paid services. Sends a FAKE token to github.com.
+# Container tests for the render image that need no GPU: ./tests/run.sh [IMAGE]
+# Uses the network for two public images (motoserver/moto: a local S3 standing in for R2; the
+# image itself serves test files). Nothing paid, nothing outside this machine is written.
 set -uo pipefail
 cd "$(dirname "$0")/.."
-IMG=${1:-cf-blender-5.2.5-vast-cuda-mini:local}
-FAKE=cfbFAKEtoken$RANDOM$RANDOM
+IMG=${1:-cf-blender-5.2.5-render:local}
+SECRET=cfbSECRET$RANDOM$RANDOM      # stands in for a link signature and the credential
 pass=0 fail=0
 ok()  { echo "PASS  $*"; pass=$((pass+1)); }
 bad() { echo "FAIL  $*"; fail=$((fail+1)); }
 run() { docker run --rm --platform linux/amd64 "$@"; }
-lock_check() {  # lock_check IMAGE: the venv's versions equal requirements-base.lock
+d=$(mktemp -d); net=cfb-test-net-$$; srv=cfb-test-srv-$$; s3=cfb-test-s3-$$
+cleanup() { docker rm -f -v "$srv" "$s3" cfb-test-boot-$$ cfb-test-job-$$ >/dev/null 2>&1; docker network rm "$net" >/dev/null 2>&1; rm -rf "$d"; }
+trap cleanup EXIT
+lock_check() {  # the venv's versions equal requirements-base.lock
     local want have
     want=$(grep -v '^#' requirements-base.lock | grep . | tr 'A-Z' 'a-z' | sort)
-    have=$(docker run --rm --platform linux/amd64 --entrypoint /venv/main/bin/python "$1" -m pip list --format=freeze 2>/dev/null \
+    have=$(run --entrypoint /venv/main/bin/python "$IMG" -m pip list --format=freeze 2>/dev/null \
            | tr 'A-Z' 'a-z' | grep -F -f <(sed 's/==.*/==/' <<<"$want") | sort)
     [[ "$want" == "$have" ]] && ok "venv libraries equal requirements-base.lock ($(wc -l <<<"$want" | tr -d ' ') pins)" \
         || { bad "venv libraries differ from requirements-base.lock"; diff <(echo "$want") <(echo "$have"); }
 }
-no_token_in() {  # <container> : the fake token appears nowhere in its filesystem or logs
-    local c=$1
-    if docker export "$c" | tar -xOf - 2>/dev/null | grep -aq "$FAKE"; then return 1; fi
-    if docker logs "$c" 2>&1 | grep -q "$FAKE"; then return 1; fi
-    return 0
-}
 
-echo "== blender, python, ffmpeg"
+echo "== blender, python, ffmpeg, handler"
 v=$(run "$IMG" blender --version 2>/dev/null | head -1)
 [[ "$v" == "Blender 5.2"* ]] && ok "blender: $v" || bad "blender --version: $v"
-p=$(run "$IMG" python -c 'import sys,numpy,PIL,requests,boto3,yaml; print(sys.version.split()[0])')
-[[ "$p" == 3.11.* ]] && ok "venv python $p with base libs" || bad "venv python: $p"
+p=$(run "$IMG" python3 -c 'import sys,numpy,PIL,requests,boto3,yaml,zstandard,handler; assert callable(handler.handler); print(sys.version.split()[0])')
+[[ "$p" == 3.11.* ]] && ok "python3 $p (the agent's) imports the handler and its libs" || bad "venv python / handler: $p"
 run "$IMG" ffmpeg -hide_banner -version >/dev/null && ok "ffmpeg" || bad "ffmpeg"
-lock_check "$IMG"
+lock_check
 id=$(run "$IMG" bash -c 'echo "$BLENDER_VERSION|$BLENDER_SHA256|$IMAGE_TAG|$BUILD_COMMIT|$BUILD_UTC|$NVIDIA_DRIVER_CAPABILITIES"')
-[[ "$id" == 5.2.5\|6a93f1316ea7*\|*:sha-*\|*\|20*\|compute,utility,graphics ]] && ok "identity ENV: $id" || bad "identity ENV: $id"
+[[ "$id" == 5.2.5\|6a93f1316ea7*\|cf-blender-5.2.5-render:sha-*\|*\|20*\|compute,utility,graphics ]] && ok "identity ENV: $id" || bad "identity ENV: $id"
 out=$(run "$IMG" blender -b --factory-startup -noaudio --python /opt/blender-setup/gpu.py 2>&1); rc=$?
 [[ $rc -ne 0 ]] && grep -q 'gpu.py\] FAILED' <<<"$out" && ok "gpu.py fails loudly without a GPU" || bad "gpu.py without GPU (rc $rc)"
+left=$(run "$IMG" bash -c 'ls /opt/cfb/bin; env' | grep -E 'cfb-prepare|cfb-run|cfb-git-askpass|CFB_CODE_DIR|CFB_DEFAULT_CMD|CFB_STATE_DIR' || true)
+[[ -z "$left" ]] && ok "no code-fetch layer left" || bad "code-fetch leftovers: $left"
 
 echo "== self-test on CPU (no GPU here)"
 out=$(run "$IMG" cfb-selftest --allow-cpu --size 32 --samples 2 --video-frames 4 2>&1)
@@ -44,123 +43,178 @@ grep -q 'PASS: Cycles CPU' <<<"$out" && grep -q '"video_bytes": [1-9]' <<<"$out"
 out=$(run "$IMG" cfb-selftest --size 32 --samples 2 --video-frames 4 2>&1); rc=$?
 [[ $rc -ne 0 ]] && grep -q 'FAIL' <<<"$out" && ok "selftest fails without GPU" || bad "selftest without GPU should fail (rc $rc)"
 
-echo "== git fetch, standalone, public repo with a (fake) token"
-c=cfb-test-git-$$
-docker run --platform linux/amd64 --name "$c" -e CFB_STANDALONE=1 \
-    -e CODE_REPO=https://github.com/pypa/sampleproject.git -e CODE_REF=main -e CODE_TOKEN="$FAKE" \
-    -e SERVICE_CMD='python -c "import os,sample; print(\"svc-env-token=\" + str(\"CODE_TOKEN\" in os.environ))"' \
-    "$IMG" >/tmp/cfb-test-$$.log 2>&1; rc=$?
-[[ $rc -eq 0 ]] && grep -q 'svc-env-token=False' /tmp/cfb-test-$$.log && ok "fetch + install + run, service has no token" \
-    || { bad "git standalone (rc $rc)"; tail -20 /tmp/cfb-test-$$.log; }
-st=$(docker cp "$c:/var/lib/cfb/status.json" - | tar -xOf -)
-grep -q '"state":"exited"' <<<"$st" && grep -q '"code_commit":"[0-9a-f]\{40\}"' <<<"$st" && ok "status: exited with commit" || bad "status: $st"
-no_token_in "$c" && ok "token not on disk or in logs (standalone)" || bad "TOKEN FOUND (standalone)"
-docker rm -f -v "$c" >/dev/null
+docker network create "$net" >/dev/null
+mkdir -p "$d/srv" "$d/job"
+docker run -d --platform linux/amd64 --name "$srv" --network "$net" -v "$d/srv:/srv:ro" --entrypoint python3 "$IMG" \
+    -m http.server 8000 --directory /srv >/dev/null
+docker run -d --name "$s3" --network "$net" motoserver/moto:latest >/dev/null
 
-echo "== git fetch with Vast boot (token must not reach /etc/environment)"
-c=cfb-test-vast-$$
-docker run -d --platform linux/amd64 --name "$c" \
-    -e CODE_REPO=https://github.com/pypa/sampleproject.git -e CODE_REF=main -e CODE_TOKEN="$FAKE" \
-    -e SERVICE_CMD='python -m http.server 8000' -e SERVICE_PORT=8000 "$IMG" >/dev/null
-for _ in $(seq 1 90); do
-    st=$(docker exec "$c" cat /var/lib/cfb/status.json 2>/dev/null || true)
-    [[ "$st" == *'"state":"running"'* || "$st" == *'"state":"failed"'* ]] && break
-    sleep 2
-done
-[[ "$st" == *'"state":"running"'* ]] && ok "vast boot: service running" || { bad "vast boot status: $st"; docker logs "$c" 2>&1 | tail -30; }
-docker exec "$c" grep -q CODE_REPO /etc/environment && ok "vast boot wrote /etc/environment" || bad "/etc/environment not written (test is not meaningful)"
-docker exec "$c" grep -q CODE_TOKEN /etc/environment && bad "CODE_TOKEN in /etc/environment" || ok "no CODE_TOKEN in /etc/environment"
-no_token_in "$c" && ok "token not on disk or in logs (vast boot)" || bad "TOKEN FOUND (vast boot)"
-docker rm -f -v "$c" >/dev/null
-
-echo "== CFB_MINIMAL_SERVICES=1: Vast boot without its UI/sync services"
-c=cfb-test-min-$$
+echo "== Vast boot (no command): minimal services, PROVISIONING_SCRIPT can import the handler"
+cat >"$d/srv/provision.sh" <<'SH'
+#!/bin/bash
+# what VMW's provisioning does: python3 (from the boot's PATH) runs an agent that imports the handler
+python3 -c 'import handler, requests, boto3, zstandard; print("handler-importable", __import__("sys").executable)' >/tmp/provisioned 2>&1
+SH
+c=cfb-test-boot-$$
 PC='localhost:1111:11111:/:Instance Portal|localhost:8080:18080:/:Jupyter|localhost:8384:18384:/:Syncthing|localhost:6006:16006:/:Tensorboard'
-docker run -d --platform linux/amd64 --name "$c" -e CFB_MINIMAL_SERVICES=1 -e PORTAL_CONFIG="$PC" -e VAST_TCP_PORT_8080=8080 \
-    -e SERVICE_CMD='sleep infinity' "$IMG" >/dev/null
-for _ in $(seq 1 60); do
-    docker exec "$c" grep -q '"state":"running"' /var/lib/cfb/status.json 2>/dev/null && break; sleep 2
-done
-sleep 10
+docker run -d --platform linux/amd64 --name "$c" --network "$net" -e CFB_MINIMAL_SERVICES=1 -e PORTAL_CONFIG="$PC" \
+    -e VAST_TCP_PORT_8080=8080 -e PROVISIONING_SCRIPT="http://$srv:8000/provision.sh" "$IMG" >/dev/null
+for _ in $(seq 1 60); do docker exec "$c" test -f /tmp/provisioned 2>/dev/null && break; sleep 2; done
+grep -q handler-importable <<<"$(docker exec "$c" cat /tmp/provisioned 2>&1)" && ok "boot ran PROVISIONING_SCRIPT; its python3 imports the handler" \
+    || { bad "PROVISIONING_SCRIPT / handler import"; docker exec "$c" cat /tmp/provisioned 2>&1 | tail -3; docker logs "$c" 2>&1 | tail -15; }
+sleep 5
 progs=$(docker exec "$c" bash -c "supervisorctl status | awk '{print \$1}' | sort | tr '\n' ' '")
-[[ "$progs" == "cfb-service cron " ]] && ok "minimal: supervisor runs only cfb-service and cron" || bad "minimal: programs '$progs'"
+[[ "$progs" == "cron " ]] && ok "minimal: supervisor runs only cron" || bad "minimal: programs '$progs'"
 docker exec "$c" bash -c 'source /opt/cfb/lib/cfb-lib.sh; cfb_minimal_services 0; ls /etc/supervisor/conf.d' | grep -q '^jupyter.conf$' \
     && ok "minimal off again restores the services' conf files" || bad "minimal restore"
 docker rm -f -v "$c" >/dev/null
 
-echo "== the install step (pip/uv, which runs the project's build hooks) does not see the token"
-d=$(mktemp -d)
-cat >"$d/uv" <<'SH'
-#!/bin/bash
-# runs where pip/uv runs the fetched project's build hooks: can anything here find the token?
-needle=$(rev <<<"$CFB_TEST_NEEDLE_REV")
-seen=False
-[[ -n "${CODE_TOKEN:-}" ]] && seen=True
-for e in /proc/[0-9]*/environ; do grep -aq -- "$needle" "$e" 2>/dev/null && { seen=True; echo "token in $e"; }; done
-echo "install-saw-token=$seen"
-exec /usr/local/bin/uv "$@"
-SH
-chmod +x "$d/uv"
-out=$(run -v "$d/uv:/opt/cfb/bin/uv:ro" -e CFB_STANDALONE=1 -e CFB_TEST_NEEDLE_REV="$(rev <<<"$FAKE")" \
-      -e CODE_REPO=https://github.com/pypa/sampleproject.git -e CODE_REF=main -e CODE_TOKEN="$FAKE" \
-      -e SERVICE_CMD=true "$IMG" 2>&1)
-grep -q 'install-saw-token=False' <<<"$out" && ! grep -q 'install-saw-token=True' <<<"$out" \
-    && ok "install step: no token in its env or any /proc/*/environ" || { bad "install step and token"; echo "$out" | tail; }
-rm -rf "$d"
+echo "== render job (cfb-render, CPU)"
+cat >"$d/job/spec.json" <<'JSON'
+{"engine": "CYCLES", "device": "CPU", "resolution": [48, 32], "samples": 2,
+ "frame_start": 1, "frame_end": 2, "output": {"path": "frames/f_####", "format": "PNG"}}
+JSON
+run -v "$d/job:/job" "$IMG" blender -b --factory-startup -noaudio --python-expr \
+    'import bpy; bpy.ops.wm.save_as_mainfile(filepath="/job/scene.blend"); bpy.ops.wm.save_as_mainfile(filepath="/job/scene_z.blend", compress=True)' >/dev/null 2>&1
+run -v "$d/job:/job" "$IMG" --blend /job/scene.blend --spec /job/spec.json --output-dir /job/out >"$d/log" 2>&1; rc=$?
+[[ $rc -eq 0 && -f "$d/job/out/frames/f_0001.png" && -f "$d/job/out/frames/f_0002.png" && -f "$d/job/out/render_result.json" ]] \
+    && ok "cfb-render: 2 frames + render_result.json" || { bad "render job (rc $rc)"; tail -20 "$d/log"; }
+sed 's/"frame_end": 2/"frame_end": 0/' "$d/job/spec.json" >"$d/job/spec_bad.json"
+out=$(run -v "$d/job:/job" "$IMG" --blend /job/scene.blend --spec /job/spec_bad.json --output-dir /job/outb 2>&1); rc=$?
+[[ $rc -eq 3 ]] && grep -q 'REFUSED: bad frame range' <<<"$out" && ok "bad frame range: refused (exit 3)" || bad "bad frame range (rc $rc)"
+sed 's/"device": "CPU"/"device": "auto"/' "$d/job/spec.json" >"$d/job/spec_auto.json"
+out=$(run -v "$d/job:/job" "$IMG" --blend /job/scene.blend --spec /job/spec_auto.json --output-dir /job/out2 2>&1); rc=$?
+[[ $rc -eq 2 ]] && grep -q 'no OptiX or CUDA device found' <<<"$out" && ok "no silent CPU fallback (exit 2, not a refusal)" || bad "render auto without GPU (rc $rc)"
+cat >"$d/job/spec_video.json" <<'JSON'
+{"engine": "BLENDER_EEVEE", "resolution": [64, 48], "samples": 4, "frame_start": 1, "frame_end": 4,
+ "output": {"path": "video/preview", "format": "FFMPEG", "ffmpeg": {"codec": "H264", "fps": 24}}}
+JSON
+run -v "$d/job:/job" "$IMG" --blend /job/scene.blend --spec /job/spec_video.json --output-dir /job/out3 >"$d/log3" 2>&1; rc=$?
+ls "$d"/job/out3/video/preview*.mp4 >/dev/null 2>&1 && [[ $rc -eq 0 ]] && ok "EEVEE preview video" || { bad "render EEVEE video (rc $rc)"; tail -15 "$d/log3"; }
+sed 's/"samples": 2,/"samples": 2, "blender_version": "5.1",/' "$d/job/spec.json" >"$d/job/spec_v.json"
+out=$(run -v "$d/job:/job" "$IMG" --blend /job/scene.blend --spec /job/spec_v.json --output-dir /job/outv 2>&1); rc=$?
+[[ $rc -eq 3 ]] && grep -q 'saved by Blender 5.2; this job needs 5.1' <<<"$out" && ok "blender_version mismatch: refused after load" || bad "version mismatch in render_job (rc $rc)"
 
-echo "== a given command does not inherit the token"
-out=$(run -e CODE_TOKEN="$FAKE" "$IMG" bash -c 'echo "token-set=${CODE_TOKEN:+yes}"')
-[[ "$out" == "token-set=" ]] && ok "command mode drops the token" || bad "command mode: $out"
+sed 's/"engine": "CYCLES"/"engine": "CYCLE"/' "$d/job/spec.json" >"$d/job/spec_eng.json"
+out=$(run -v "$d/job:/job" "$IMG" --blend /job/scene.blend --spec /job/spec_eng.json --output-dir /job/oute 2>&1); rc=$?
+[[ $rc -eq 3 ]] && grep -q 'REFUSED: bad spec' <<<"$out" && ok "unknown engine: refused (exit 3), not a crash" || bad "unknown engine (rc $rc): $(grep -E 'REFUSED|FAILED' <<<"$out")"
 
-echo "== git still gets the token (askpass) when the host asks for credentials"
-d=$(mktemp -d)
-cat >"$d/askpass" <<'SH'
-#!/bin/sh
-needle=$(echo "$CFB_TEST_NEEDLE_REV" | rev)
-case "$1" in Username*) ;; *) [ "$CODE_TOKEN" = "$needle" ] && echo "askpass-got-token=True" >&2 || echo "askpass-got-token=False" >&2 ;; esac
-exec /opt/cfb/bin/cfb-git-askpass.real "$@"
-SH
-chmod +x "$d/askpass"
-out=$(run -v "$d/askpass:/opt/cfb/bin/cfb-git-askpass.wrap:ro" -e CFB_STANDALONE=1 -e CFB_TEST_NEEDLE_REV="$(rev <<<"$FAKE")" \
-      -e CODE_REPO=https://github.com/cfb-nonexistent-owner/nope.git -e CODE_REF=main -e CODE_TOKEN="$FAKE" -e SERVICE_CMD=true \
-      --entrypoint bash "$IMG" -c 'cp /opt/cfb/bin/cfb-git-askpass /opt/cfb/bin/cfb-git-askpass.real && cp /opt/cfb/bin/cfb-git-askpass.wrap /opt/cfb/bin/cfb-git-askpass && exec /opt/cfb/bin/cfb-entry' 2>&1)
-grep -q 'askpass-got-token=True' <<<"$out" && ok "token reaches git's askpass" || { bad "askpass did not get the token"; echo "$out" | tail -5; }
-rm -rf "$d"
+echo "== walk"
+cat >"$d/job/walk.json" <<'JSON'
+{"version": 1, "fps": 10, "keys": [
+  {"t": 0, "position": [0, -8, 1.6], "target": [0, 0, 1], "lens": 30},
+  {"t": 1, "position": [4, -6, 1.6], "target": [0, 0, 1], "lens": 40},
+  {"t": 2, "position": [8, 0, 2.0], "target": [0, 0, 1], "lens": 50}]}
+JSON
+out=$(run -v "$d/job:/job" "$IMG" blender -b --factory-startup -noaudio --python-exit-code 1 --python-expr '
+import sys, math; sys.path.insert(0, "/opt/cfb/lib")
+import bpy, cfb_walk
+from mathutils import Vector
+w = cfb_walk.load("/job/walk.json", "/job")
+for k in w["keys"]:
+    p, r, lens = cfb_walk.pose(w, k["t"])
+    assert (p - k["position"]).length < 1e-6 and abs(lens - k["lens"]) < 1e-6, (p, lens)
+    fwd = r @ Vector((0, 0, -1)); want = (k["target"] - p).normalized()
+    assert (fwd - want).length < 1e-5, (fwd, want)
+p, r, lens = cfb_walk.pose(w, 0.5); assert abs(lens - 35) < 1e-6
+w2 = cfb_walk.load({"keys": [{"t": 0, "position": [0, 0, 0], "rotation": [90, 0, 0], "lens": 50}, {"t": 2, "position": [2, 4, 0], "rotation": [90, 0, 90], "lens": 50}]}, "/")
+p, r, _ = cfb_walk.pose(w2, 1.0); assert (p - Vector((1, 2, 0))).length < 1e-6, p
+assert abs(r.to_euler().z - math.radians(45)) < 1e-4, r.to_euler()
+assert cfb_walk.last_frame(w, bpy.context.scene) == 21
+for bad in ({"keys": [{"t": 0, "position": [0,0,0], "target": [1,0,0], "rotation": [0,0,0], "lens": 50}, {"t": 1, "position": [0,0,0], "target": [1,0,0], "lens": 50}]},
+            {"keys": [{"t": 0, "position": [0,0,0], "target": [1,0,0], "lens": 50}, {"t": float("nan"), "position": [0,0,0], "target": [1,0,0], "lens": 50}]},
+            {"keys": [{"t": 0, "position": [0,0,0], "target": [1,0,0], "lens": 50}, {"t": float("inf"), "position": [0,0,0], "target": [1,0,0], "lens": 50}]},
+            {"keys": [{"t": 1, "position": [0,0,0], "target": [1,0,0], "lens": 50}, {"t": 1, "position": [0,0,0], "target": [1,0,0], "lens": 50}]},
+            {"keys": [{"t": 0, "position": [0,0,0], "target": [1,0,0], "lens": 50}]}):
+    try: cfb_walk.load(bad, "/"); raise SystemExit("bad walk accepted")
+    except cfb_walk.WalkError: pass
+print("WALK-MATH-OK")' 2>&1)
+grep -q WALK-MATH-OK <<<"$out" && ok "walk math: keys hit exactly, targets looked at, slerp, Catmull-Rom midpoint, bad walks refused" \
+    || { bad "walk math"; echo "$out" | grep -v '^Blender\|^Read' | tail -12; }
+cat >"$d/job/spec_walk.json" <<'JSON'
+{"engine": "CYCLES", "device": "CPU", "resolution": [48, 32], "samples": 1, "walk": "walk.json",
+ "frame_start": 5, "frame_end": 7, "output": {"path": "walk/f_####", "format": "PNG"}}
+JSON
+run -v "$d/job:/job" "$IMG" --blend /job/scene.blend --spec /job/spec_walk.json --output-dir /job/outw >"$d/logw" 2>&1; rc=$?
+[[ $rc -eq 0 && -f "$d/job/outw/walk/f_0005.png" && -f "$d/job/outw/walk/f_0007.png" && ! -f "$d/job/outw/walk/f_0004.png" ]] \
+    && grep -q '"walk"' "$d/job/outw/render_result.json" && ok "walk chunk: frames 5-7 rendered from the walk camera" || { bad "walk chunk (rc $rc)"; tail -15 "$d/logw"; }
+sed 's/"frame_end": 7/"frame_end": 30/' "$d/job/spec_walk.json" >"$d/job/spec_walk_bad.json"
+out=$(run -v "$d/job:/job" "$IMG" --blend /job/scene.blend --spec /job/spec_walk_bad.json --output-dir /job/outwb 2>&1); rc=$?
+[[ $rc -eq 3 ]] && grep -q 'outside the walk (frames 1-21)' <<<"$out" && ok "walk: a chunk past the walk's end is refused" || bad "walk range (rc $rc)"
+cat >"$d/job/spec_walk_video.json" <<'JSON'
+{"engine": "BLENDER_EEVEE", "resolution": [64, 48], "samples": 2, "walk": "walk.json",
+ "output": {"path": "walkvideo/walk", "format": "FFMPEG", "ffmpeg": {"codec": "H264"}}}
+JSON
+run -v "$d/job:/job" "$IMG" --blend /job/scene.blend --spec /job/spec_walk_video.json --output-dir /job/outwv >"$d/logwv" 2>&1; rc=$?
+ls "$d"/job/outwv/walkvideo/walk*.mp4 >/dev/null 2>&1 && [[ $rc -eq 0 ]] && grep -q '"frames": \[\s*1,\s*21' <(tr -d '\n' <"$d/job/outwv/render_result.json") \
+    && ok "walk video: whole walk (frames 1-21) by default" || { bad "walk video (rc $rc)"; tail -15 "$d/logwv"; }
 
-echo "== failures are loud"
-out=$(run -e CFB_STANDALONE=1 -e CODE_REPO=https://github.com/cfb-nonexistent-owner/nope.git -e CODE_REF=main \
-      -e CODE_TOKEN="$FAKE" -e SERVICE_CMD=true "$IMG" 2>&1); rc=$?
-[[ $rc -ne 0 ]] && grep -q 'FAILED: git fetch' <<<"$out" && ok "bad repo fails loudly" || { bad "bad repo (rc $rc)"; echo "$out" | tail; }
-grep -q "$FAKE" <<<"$out" && bad "token printed on failure" || ok "token not printed on failure"
-out=$(run -e CFB_STANDALONE=1 -e CODE_URL=https://github.com/pypa/sampleproject/archive/refs/heads/main.tar.gz \
-      -e CODE_SHA256=0000000000000000000000000000000000000000000000000000000000000000 -e SERVICE_CMD=true "$IMG" 2>&1); rc=$?
-[[ $rc -ne 0 ]] && grep -q 'FAILED: sha256 mismatch' <<<"$out" && ok "sha256 mismatch fails loudly" || { bad "sha mismatch (rc $rc)"; echo "$out" | tail; }
-out=$(run -e CFB_STANDALONE=1 -e CODE_REPO=https://user:pw@github.com/x/y.git -e CODE_REF=main -e SERVICE_CMD=true "$IMG" 2>&1)
-grep -q 'must not contain credentials' <<<"$out" && ok "credentials in URL refused" || bad "credentials in URL: $out"
-
-echo "== restarts: 3, recorded, then failed"
-c=cfb-test-restart-$$
-docker run --platform linux/amd64 --name "$c" -e CFB_STANDALONE=1 -e CFB_RESTART_DELAY=0 \
-    -e SERVICE_CMD='echo crash; exit 3' "$IMG" >/dev/null 2>&1; rc=$?
-st=$(docker cp "$c:/var/lib/cfb/status.json" - | tar -xOf -)
-n=$(docker logs "$c" 2>&1 | grep -c '^crash')
-[[ $rc -eq 3 && $n -eq 4 && "$st" == *'"state":"failed"'* && "$st" == *'"restarts":3'* ]] \
-    && ok "1 start + 3 restarts, status failed, restarts 3" || bad "restarts (rc $rc, runs $n): $st"
+echo "== VMW handler, end to end (local S3, files served over http, fake signed links)"
+cp "$d/job/scene.blend" "$d/srv/scene.blend"; cp "$d/job/scene_z.blend" "$d/srv/scene_z.blend"; cp "$d/job/walk.json" "$d/srv/walk.json"
+printf 'BLENDER17-01v0501' >"$d/srv/old.blend"; head -c 4096 /dev/zero >>"$d/srv/old.blend"
+cat >"$d/job/run_handler.py" <<'PY'
+import json, os, sys, boto3, hashlib
+from botocore.config import Config
+import handler
+cfg = json.load(open("/job/cfg.json"))
+ep, secret = cfg["endpoint"], cfg["secret"]
+admin = boto3.client("s3", endpoint_url=ep, aws_access_key_id="admin", aws_secret_access_key="admin", region_name="us-east-1")
+try: admin.create_bucket(Bucket="cf-working")
+except Exception: pass
+def job(blend, walk=True, attempt=7):
+    inp = {"blend": f"{cfg['srv']}/{blend}?X-Amz-Signature={secret}",
+           "spec": {"engine": "CYCLES", "device": "CPU", "resolution": [48, 32], "samples": 1, "frame_start": 2, "frame_end": 3,
+                    "output": {"path": "frames/f_####", "format": "PNG"}},
+           "output": {"prefix": "cf/org/app/2026/12/03/req1/", "bucket": "cf-working", "endpoint": ep,
+                      "access_key_id": "AK" + secret, "secret_access_key": "SK" + secret, "session_token": "ST" + secret}}
+    if walk: inp["walk"] = f"{cfg['srv']}/walk.json?X-Amz-Signature={secret}"
+    if attempt: inp["attempt"] = attempt
+    return {"id": "req1", "input": inp}
+out = {}
+r = handler.handler(job("scene.blend")); out["ok"] = r
+if r.get("status") == "ok":
+    out["checks"] = []
+    for f in r["files"]:
+        body = admin.get_object(Bucket="cf-working", Key=f["key"])["Body"].read()
+        out["checks"].append(hashlib.sha256(body).hexdigest() == f["sha256"] and len(body) == f["bytes"])
+out["zstd"] = handler.handler(job("scene_z.blend", walk=False, attempt=8))["status"]
+out["old"] = handler.handler(job("old.blend", walk=False))
+out["missing"] = handler.handler(job("nope.blend", walk=False))
+os.environ["CFB_MULTIPART_THRESHOLD"] = os.environ["CFB_MULTIPART_PART"] = str(5 * 1024 * 1024)
+os.makedirs("/tmp/big/sub", exist_ok=True)
+open("/tmp/big/sub/big.bin", "wb").write(os.urandom(12 * 1024 * 1024))
+c = handler.s3_client({"endpoint": ep, "access_key_id": "a", "secret_access_key": "b"})
+files = handler.upload_dir(c, "cf-working", "cf/mp/attempt-1/", "/tmp/big")
+etag = admin.head_object(Bucket="cf-working", Key="cf/mp/attempt-1/sub/big.bin")["ETag"]
+out["multipart"] = {"flag": files[0]["multipart"], "etag_parts": etag.strip('"').split("-")[-1] if "-" in etag else None}
+print("HANDLER-RESULT " + json.dumps(out))
+PY
+printf '{"endpoint": "http://%s:5000", "srv": "http://%s:8000", "secret": "%s"}' "$s3" "$srv" "$SECRET" >"$d/job/cfg.json"
+c=cfb-test-job-$$
+docker run --platform linux/amd64 --name "$c" --network "$net" -e CFB_HANDLER_ALLOW_HTTP=1 -e PILOT_TOKEN="PT$SECRET" \
+    -v "$d/job/run_handler.py:/opt/run_handler.py:ro" -v "$d/job/cfg.json:/job/cfg.json:ro" \
+    --entrypoint python3 "$IMG" /opt/run_handler.py >"$d/logh" 2>&1; rc=$?
+res=$(sed -n 's/^HANDLER-RESULT //p' "$d/logh")
+q() { python3 -c 'import json,sys; r=json.loads(sys.argv[1]); print(eval(sys.argv[2]))' "$res" "$1" 2>/dev/null; }
+[[ $rc -eq 0 && "$(q 'r["ok"]["status"]')" == ok ]] && ok "handler: ok" || { bad "handler run (rc $rc): $(q 'r["ok"]')"; tail -25 "$d/logh"; }
+[[ "$(q 'sorted(f["name"] for f in r["ok"]["files"])')" == "['frames/f_0002.png', 'frames/f_0003.png', 'render_result.json']" ]] \
+    && [[ "$(q 'all(f["key"].startswith("cf/org/app/2026/12/03/req1/attempt-7/") for f in r["ok"]["files"])')" == True ]] \
+    && ok "handler: files under <prefix>/attempt-7/, render_result.json included" || bad "handler files: $(q '[f["key"] for f in r["ok"]["files"]]')"
+[[ "$(q 'all(r["checks"]) and len(r["checks"]) == 3')" == True ]] && ok "handler: uploaded bytes match the reported sha256 and size" || bad "handler checksums"
+[[ "$(q 'sorted(r["ok"]["timings"])')" == "['download_s', 'render_s', 'total_s', 'upload_s']" && "$(q 'r["ok"]["render"]["walk"]["frames"]')" == "[2, 3]" ]] \
+    && ok "handler: timings, and the walk drove frames 2-3" || bad "handler timings/walk: $(q 'r["ok"]["timings"]') $(q 'r["ok"]["render"].get("walk")')"
+[[ "$(q 'r["zstd"]')" == ok ]] && ok "handler: a compressed (zstd) .blend passes the version check" || bad "zstd blend: $(q 'r["zstd"]')"
+[[ "$(q 'r["old"]["status"]')" == refused ]] && grep -q 'saved by Blender 5.1; this image runs 5.2' <<<"$(q 'r["old"]["error"]')" \
+    && ok "handler: a 5.1 .blend is refused before rendering" || bad "old blend: $(q 'r["old"]')"
+[[ "$(q 'r["missing"]["status"]')" == refused ]] && ok "handler: a 404 link is refused (final)" || bad "missing blend: $(q 'r["missing"]')"
+[[ "$(q 'r["multipart"]["flag"]')" == True && "$(q 'r["multipart"]["etag_parts"]')" == 3 ]] && ok "upload above the threshold is multipart (3 parts of 5 MiB)" \
+    || bad "multipart: $(q 'r["multipart"]')"
+# grep -c reads to the end: with -q an early match would SIGPIPE the producer and pipefail would hide it
+n_out=$( { cat "$d/logh"; docker logs "$c" 2>&1; } | grep -ac "$SECRET")
+[[ "$n_out" == 0 ]] && ok "no link signature or credential in the output" || bad "a secret is in the handler's output ($n_out lines)"
+n_disk=$(docker export "$c" | tar -xOf - --exclude='opt/run_handler.py' --exclude='job/*' 2>/dev/null | grep -ac "$SECRET")
+[[ "$n_disk" == 0 ]] && ok "no link signature or credential on the container's disk" || bad "a secret is on the container's disk ($n_disk matches)"
 docker rm -f -v "$c" >/dev/null
-
-echo "== secrets in a presigned URL are redacted"
-out=$(run -e CFB_STANDALONE=1 -e CFB_STATUS_FILE=/tmp/st.json \
-      -e CODE_URL="https://github.com/pypa/sampleproject/archive/refs/heads/main.tar.gz?sig=cfbSECRETsig" \
-      -e CODE_SHA256=0000000000000000000000000000000000000000000000000000000000000000 -e SERVICE_CMD=true \
-      --entrypoint bash "$IMG" -c '/opt/cfb/bin/cfb-entry; cat /tmp/st.json' 2>&1)
-grep -q 'sha256 mismatch' <<<"$out" && ! grep -q cfbSECRETsig <<<"$out" && ok "query string kept out of logs and status" || { bad "presigned URL secret shown"; echo "$out" | tail -5; }
-
-echo "== CODE_URL tarball with correct sha256"
-url=https://files.pythonhosted.org/packages/source/s/sampleproject/sampleproject-4.0.0.tar.gz
-sha=$(curl -fsSL "$url" | shasum -a 256 | cut -d' ' -f1)
-out=$(run -e CFB_STANDALONE=1 -e CODE_URL="$url" -e CODE_SHA256="$sha" \
-      -e SERVICE_CMD='python -c "import sample; print(\"url-ok\")"' "$IMG" 2>&1); rc=$?
-[[ $rc -eq 0 ]] && grep -q url-ok <<<"$out" && ok "url + sha256 + install" || { bad "url install (rc $rc)"; echo "$out" | tail; }
 
 echo; echo "passed $pass, failed $fail"
 [[ $fail -eq 0 ]]

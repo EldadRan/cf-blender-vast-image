@@ -10,10 +10,6 @@ if command -v nvidia-smi >/dev/null 2>&1; then
 else
     echo "[cfb-selftest] nvidia-smi not found (no NVIDIA driver mounted?)"
 fi
-# the CPU image (CFB_VARIANT=cpu) runs the CPU self-test unless a device is named
-if [[ "${CFB_VARIANT:-}" == cpu && " $* " != *" --device "* && " $* " != *" --cpu "* ]]; then
-    set -- --cpu "$@"
-fi
 out=$(blender -b --factory-startup -noaudio --python-exit-code 1 --python /opt/cfb/lib/selftest.py -- "$@" 2>&1)
 rc=$?
 line=$(grep '^CFB_SELFTEST ' <<<"$out" | tail -1)
@@ -26,9 +22,7 @@ fi
 json=${line#CFB_SELFTEST }
 echo "$json" | jq . 2>/dev/null || echo "$json"
 total=$(awk -v a="$t0" -v b="$(date +%s.%N)" 'BEGIN{printf "%.2f", b-a}')
-if [[ $rc -eq 0 && "$(jq -r '.variant // ""' <<<"$json" 2>/dev/null)" == cpu ]]; then
-    echo "[cfb-selftest] PASS (CPU): $(jq -r '"\(.cpu.model) x\(.cpu.blender_threads) threads; Cycles CPU warm \(.cycles[0].second_render_s) s; Cycles+OIDN \(.oidn.render_s) s; Workbench \(.workbench.second_render_s) s; EEVEE on \(.eevee.gl_renderer) warm \(.eevee.second_render_s) s, video \(.eevee.video_s) s"' <<<"$json" 2>/dev/null), total $total s"
-elif [[ $rc -eq 0 ]]; then
+if [[ $rc -eq 0 ]]; then
     echo "[cfb-selftest] PASS: $(jq -r '[(.cycles[] | "Cycles " + .backend + " on " + (.devices|join(", ")) + " warm " + (.second_render_s|tostring) + " s")] + [(.eevee // empty | "EEVEE on " + .gl_renderer + " warm " + (.second_render_s|tostring) + " s, video " + (.video_s|tostring) + " s")] | join("; ")' <<<"$json" 2>/dev/null), total $total s"
 else
     echo "[cfb-selftest] FAIL: $(jq -r '(.errors // ["see above"]) | join("; ")' <<<"$json" 2>/dev/null), total $total s"

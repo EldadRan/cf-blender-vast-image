@@ -28,7 +28,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-DEFAULT_REPO = "cf-blender-5.2.5-vast-cuda-mini"
+DEFAULT_REPO = "cf-blender-5.2.5-render"
 REGISTRIES = {"ghcr": "ghcr.io", "dockerhub": "docker.io"}
 ACCEPT = ", ".join([
     "application/vnd.oci.image.index.v1+json",

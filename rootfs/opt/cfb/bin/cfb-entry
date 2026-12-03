@@ -1,100 +1,25 @@
 #!/bin/bash
 # cfb-entry: image entrypoint.
-#   docker run IMAGE                -> prepare (fetch + install) the service, then boot
-#                                      (Vast boot + supervisor; standalone if CFB_STANDALONE=1
-#                                       or the base image has no Vast boot)
-#   docker run IMAGE cfb-selftest   -> run that command instead (any command works)
-#   docker run IMAGE --flag ...     -> "$CFB_DEFAULT_CMD --flag ..." (render target: cfb-render)
-#   CFB_MINIMAL_SERVICES=1          -> Vast boot without its UI/sync services (see cfb-lib.sh)
-#   CFB_PREPARE_COMMANDS=1 + CODE_* -> "docker run IMAGE CMD...": fetch + install first, then exec
-#                                      CMD in the project directory with the venv active (for hosts
-#                                      such as Railway that only take a start command; the CPU
-#                                      image sets it)
+#   docker run IMAGE                  -> Vast boot (SSH, supervisor). On Vast, the boot runs
+#                                        PROVISIONING_SCRIPT, which delivers VMW's agent; the agent
+#                                        calls handler(job) (/opt/cfb/handler/handler.py).
+#                                        Without Vast's boot (another base): usage, exit 2.
+#   docker run IMAGE --blend B --spec S [--output-dir D]
+#                                     -> cfb-render: one render job without VMW
+#   docker run IMAGE CMD...           -> runs CMD (cfb-selftest, bash, ...)
+#   CFB_MINIMAL_SERVICES=1            -> Vast boot without its UI/sync services (see cfb-lib.sh)
 set -uo pipefail
 set +x
 source /opt/cfb/lib/cfb-lib.sh
 
-# A given command normally runs at once, without fetching code. With CFB_PREPARE_COMMANDS=1 and a
-# code source it runs after the fetch + install instead (see the end of this script).
-run_cmd=0
-if [[ $# -gt 0 && "${CFB_PREPARE_COMMANDS:-0}" == 1 && -n "${CODE_REPO:-}${CODE_URL:-}" ]]; then
-    run_cmd=1
+if [[ $# -gt 0 ]]; then
+    [[ "$1" == -* ]] && exec /opt/cfb/bin/cfb-render "$@"
+    exec "$@"
 fi
-if (( ! run_cmd )); then
-    if [[ $# -gt 0 || -n "${CFB_DEFAULT_CMD:-}" ]]; then
-        # a given command (self-test, render job, shell) never needs the code token
-        unset CODE_TOKEN CODE_TOKEN_USER CODE_TOKEN_SCHEME
-    fi
-    if [[ $# -gt 0 ]]; then
-        if [[ "$1" == -* && -n "${CFB_DEFAULT_CMD:-}" ]]; then
-            exec "$CFB_DEFAULT_CMD" "$@"
-        fi
-        exec "$@"
-    fi
-    if [[ -n "${CFB_DEFAULT_CMD:-}" ]]; then
-        exec "$CFB_DEFAULT_CMD"
-    fi
-fi
-
-# The token must not stay in this process's /proc/<pid>/environ (unset does not change that,
-# and the fetched project's build hooks could read it there during pip install). So re-exec
-# without it in the environment, handing it over on a pipe (fd 3), and keep it in an unexported
-# variable only.
-if [[ -n "${CODE_TOKEN:-}" ]]; then
-    _t=$CODE_TOKEN
-    unset CODE_TOKEN
-    export CFB_TOKEN_FD=3
-    exec "$0" "$@" 3< <(printf '%s' "$_t")
-fi
-_code_token=""
-if [[ "${CFB_TOKEN_FD:-}" == 3 ]]; then
-    IFS= read -r -d '' _code_token <&3 || true
-    exec 3<&-
-fi
-unset CFB_TOKEN_FD
-
-cfb_forget_code_info
-cfb_status starting "container starting"
-
-# Optional: serve the status directory so an orchestrator can poll it before the service's
-# own /health exists:  GET http://HOST:$CFB_STATUS_PORT/status.json
-if [[ -n "${CFB_STATUS_PORT:-}" ]]; then
-    "${CFB_VENV}/bin/python" -m http.server "$CFB_STATUS_PORT" \
-        --directory "$CFB_STATE_DIR" >/dev/null 2>&1 &
-fi
-
-# Fetch and install. The token reaches cfb-prepare on a pipe, never a file or the environment:
-# Vast's boot copies the whole environment into /etc/environment, and the service must not
-# inherit it either.
-if [[ -n "$_code_token" ]]; then
-    CFB_TOKEN_FD=3 /opt/cfb/bin/cfb-prepare 3< <(printf '%s' "$_code_token")
-else
-    /opt/cfb/bin/cfb-prepare
-fi
-prepare_rc=$?
-unset _code_token CODE_TOKEN_USER CODE_TOKEN_SCHEME
-
-if [[ $prepare_rc -ne 0 && "$(cfb_status_state)" != failed ]]; then
-    cfb_status failed "cfb-prepare exited with code $prepare_rc"
-fi
-
-if (( ! run_cmd )) && [[ "${CFB_STANDALONE:-0}" != 1 && -x /opt/instance-tools/bin/entrypoint.sh ]]; then
-    # Vast boot: SSH, portal, supervisor; supervisor runs cfb-run (conf.d/cfb-service.conf).
-    # After a failed prepare the instance still boots so it can be inspected; cfb-run won't start.
+if [[ -x /opt/instance-tools/bin/entrypoint.sh ]]; then
     boot_args=()
     cfb_minimal_services "${CFB_MINIMAL_SERVICES:-0}" && boot_args=(--no-force-jupyter --no-update-portal)
     exec /opt/instance-tools/bin/entrypoint.sh "${boot_args[@]}"
 fi
-[[ $prepare_rc -eq 0 ]] || exit "$prepare_rc"
-if (( run_cmd )); then
-    # the start command replaces SERVICE_CMD: no restarts here, the host (e.g. Railway) restarts
-    cd "$(cat "${CFB_STATE_DIR}/project_dir" 2>/dev/null || echo "$CFB_CODE_DIR")" 2>/dev/null || cd /
-    # shellcheck disable=SC1091
-    source "${CFB_VENV}/bin/activate"
-    # shellcheck disable=SC1091
-    [[ -f "${CFB_STATE_DIR}/code_info" ]] && source "${CFB_STATE_DIR}/code_info"   # ref/commit from cfb-prepare
-    CFB_STATUS_PID=$$
-    cfb_status running "command started: $1"
-    exec "$@"
-fi
-exec /opt/cfb/bin/cfb-run
+cfb_log "this base has no Vast boot: give a command (cfb-selftest, bash) or --blend/--spec for cfb-render"
+exit 2

@@ -1,6 +1,0 @@
-#!/bin/sh
-# GIT_ASKPASS helper: answers git's prompts from the environment. Holds no secret itself.
-case "$1" in
-    Username*) printf '%s\n' "${CODE_TOKEN_USER:-x-access-token}" ;;
-    *)         printf '%s\n' "${CODE_TOKEN:-}" ;;
-esac

@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# publish.sh: publish the images built by build.sh to GHCR and, when configured, Docker Hub: the
-# SAME build, by digest, with the same tags. Meant for CI (.github/workflows/build.yml); runs
+# publish.sh: publish the render image built by build.sh to GHCR and, when configured, Docker Hub:
+# the SAME build, by digest, with the same tags. Meant for CI (.github/workflows/image.yml); runs
 # locally only with --owner-approved, because publishing is the owner's decision.
 #
-#   ./publish.sh --check-published --ghcr-namespace OWNER [--image KEY]
-#       prints yes (sha-<commit> on GHCR for every selected image), no (for none) or partial
-#   ./publish.sh --ghcr-namespace OWNER [--image KEY] [--dockerhub-namespace OWNER] [--from-existing | --rebuild]
+#   ./publish.sh --check-published --ghcr-namespace OWNER
+#       prints yes (sha-<commit> is on GHCR) or no
+#   ./publish.sh --ghcr-namespace OWNER [--dockerhub-namespace OWNER] [--from-existing | --rebuild]
 #
-# --image service|render|cpu (or a comma list) publishes or checks only those images: only their
-# own tags move, no other image is touched. Without --image: all three.
+# Only cf-blender-<blender>-render is published here. Tags of the retired images
+# (cf-blender-<blender>-vast-cuda-mini, -vast-cuda-mini-render, -cpu) are never touched.
 #
 # Modes:
 #   default          push the local build (<repo>:sha-<commit>). Refuses if sha-<commit> already
@@ -26,7 +26,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-ghcr_ns="" hub_ns="" approved=0 mode=build image=""
+ghcr_ns="" hub_ns="" approved=0 mode=build
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --ghcr-namespace) ghcr_ns=$2; shift 2 ;;
@@ -35,8 +35,7 @@ while [[ $# -gt 0 ]]; do
         --from-existing) mode=existing; shift ;;
         --rebuild) mode=rebuild; shift ;;
         --check-published) mode=check; shift ;;
-        --image) image=$2; shift 2 ;;
-        -h|--help) sed -n '2,28p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,25p' "$0"; exit 0 ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
     esac
 done
@@ -52,19 +51,8 @@ ghcr_ns=$(tr 'A-Z' 'a-z' <<<"$ghcr_ns"); hub_ns=$(tr 'A-Z' 'a-z' <<<"$hub_ns")
 
 BLENDER_VERSION=$(sed -n 's/^ARG BLENDER_VERSION=//p' Dockerfile | head -1)
 commit=$(git rev-parse --short=12 HEAD)
-name="cf-blender-${BLENDER_VERSION}-vast-cuda-mini"
 sha_tag="sha-$commit"
-all=("$name" "$name-render" "cf-blender-${BLENDER_VERSION}-cpu")
-repos=()
-IFS=, read -r -a keys <<<"${image:-service,render,cpu}"
-for k in "${keys[@]}"; do
-    case "$k" in
-        service) repos+=("$name") ;;
-        render)  repos+=("$name-render") ;;
-        cpu)     repos+=("cf-blender-${BLENDER_VERSION}-cpu") ;;
-        *) echo "publish.sh: --image takes service, render, cpu (comma-separated)" >&2; exit 2 ;;
-    esac
-done
+repos=("cf-blender-${BLENDER_VERSION}-render")
 
 # tag_digest REF: the manifest digest; empty when the tag does not exist; any other error fails
 tag_digest() {
@@ -106,7 +94,7 @@ if [[ $mode == check ]]; then
         d=$(tag_digest "$ghcr_host/$ghcr_ns/$repo:$sha_tag")
         [[ -n "$d" ]] && n=$((n + 1))
     done
-    if (( n == ${#repos[@]} )); then echo yes; elif (( n == 0 )); then echo no; else echo partial; fi
+    if (( n == ${#repos[@]} )); then echo yes; else echo no; fi
     exit 0
 fi
 [[ -z "$(git status --porcelain --untracked-files=no)" ]] || { echo "publish.sh: the work tree has changes; publish a clean commit" >&2; exit 2; }

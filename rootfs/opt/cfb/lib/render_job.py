@@ -11,6 +11,8 @@ job.json (every field optional except where noted):
   "frame_start": 1, "frame_end": 1, "frame_step": 1,   # or "frames": [1, 5, 9]
   "camera": "Camera",                 # object name; default: the scene camera
   "scene": "Scene",                   # scene name; default: the active scene
+  "walk": {...} | "walk.json",        # a camera walk (below), inline or a file path (relative to the spec)
+  "blender_version": "5.2",           # refuse a .blend saved by another Blender major.minor
   "output": {
     "path": "out/frame_####",         # relative to --output-dir; #### = frame number
     "format": "PNG",                  # PNG | JPEG | OPEN_EXR | TIFF | WEBP | FFMPEG
@@ -21,6 +23,11 @@ job.json (every field optional except where noted):
   }
 }
 Writes <output-dir>/render_result.json listing the files written and the timings.
+
+Walk: see cfb_walk.py (spec.walk; frames default to the whole walk).
+
+Exit codes: 0 all outputs written; 1 some output missing; 2 failure (no GPU, crash);
+3 refused: the spec or the .blend is wrong (another host would refuse it too).
 """
 import argparse
 import json
@@ -32,6 +39,7 @@ import bpy
 
 sys.path.insert(0, "/opt/cfb/lib")
 import cfb_gpu  # noqa: E402
+import cfb_walk  # noqa: E402
 
 
 def parse_args():
@@ -45,6 +53,23 @@ def parse_args():
 def fail(msg):
     print(f"[cfb-render] FAILED: {msg}", file=sys.stderr, flush=True)
     sys.exit(2)
+
+
+def refuse(msg):
+    """The job's input is wrong: final, another host would refuse it too."""
+    print(f"[cfb-render] REFUSED: {msg}", file=sys.stderr, flush=True)
+    sys.exit(3)
+
+
+def check_blender_version(wanted):
+    """Refuse a .blend saved by another Blender major.minor than `wanted` ("5.2")."""
+    saved = tuple(bpy.data.version[:2])
+    try:
+        want = tuple(int(p) for p in str(wanted).split(".")[:2])
+    except ValueError:
+        refuse(f"blender_version {wanted!r} is not like '5.2'")
+    if saved != want:
+        refuse(f"the .blend was saved by Blender {saved[0]}.{saved[1]}; this job needs {want[0]}.{want[1]}")
 
 
 def pick_device(scene, wanted):
@@ -79,26 +104,37 @@ def configure_output(scene, out, output_dir):
             scene.render.fps = int(spec["fps"])
     path = out.get("path", "frame_####")
     if os.path.isabs(path):
-        fail("output.path must be relative to --output-dir")
+        refuse("output.path must be relative to --output-dir")
     full = os.path.normpath(os.path.join(output_dir, path))
     if not full.startswith(os.path.normpath(output_dir) + os.sep):
-        fail("output.path escapes --output-dir")
+        refuse("output.path escapes --output-dir")
     os.makedirs(os.path.dirname(full), exist_ok=True)
     scene.render.filepath = full
     scene.render.use_file_extension = True
     return fmt
 
 
-def main():
-    args = parse_args()
-    with open(args.spec, encoding="utf-8") as fh:
-        spec = json.load(fh)
+def setup(args):
+    """Apply the spec to the scene. Returns (scene, fmt, frames, result, output_dir)."""
+    try:
+        with open(args.spec, encoding="utf-8") as fh:
+            spec = json.load(fh)
+    except ValueError as exc:
+        refuse(f"the spec is not JSON: {exc}")
+    if not isinstance(spec, dict):
+        refuse("the spec must be a JSON object")
+    if "blender_version" in spec:
+        check_blender_version(spec["blender_version"])
+    try:
+        walk = cfb_walk.load(spec["walk"], os.path.dirname(os.path.abspath(args.spec))) if spec.get("walk") is not None else None
+    except cfb_walk.WalkError as exc:
+        refuse(str(exc))
     output_dir = os.path.abspath(args.output_dir)
     os.makedirs(output_dir, exist_ok=True)
 
     scene = bpy.data.scenes.get(spec["scene"]) if "scene" in spec else bpy.context.scene
     if scene is None:
-        fail(f"scene {spec['scene']!r} not found")
+        refuse(f"scene {spec['scene']!r} not found")
 
     engine = spec.get("engine", scene.render.engine)
     scene.render.engine = engine
@@ -121,21 +157,21 @@ def main():
     if "camera" in spec:
         cam = bpy.data.objects.get(spec["camera"])
         if cam is None or cam.type != "CAMERA":
-            fail(f"camera {spec['camera']!r} not found")
+            refuse(f"camera {spec['camera']!r} not found")
         scene.camera = cam
-    if scene.camera is None:
-        fail("the scene has no camera; set spec.camera")
+    if scene.camera is None and walk is None:
+        refuse("the scene has no camera; set spec.camera")
 
     fmt = configure_output(scene, spec.get("output", {}), output_dir)
 
-    t_all = time.perf_counter()
     if fmt == "FFMPEG" or "frames" not in spec:
         # default: the current frame only; set frame_start/frame_end for a range
-        start = int(spec.get("frame_start", scene.frame_current))
-        end = int(spec.get("frame_end", start))
+        # with a walk: the whole walk unless the spec names the chunk
+        start = int(spec.get("frame_start", 1 if walk else scene.frame_current))
+        end = int(spec.get("frame_end", cfb_walk.last_frame(walk, scene) if walk and "frame_start" not in spec else start))
         step = int(spec.get("frame_step", 1))
         if end < start or step < 1:
-            fail(f"bad frame range: frame_start {start}, frame_end {end}, frame_step {step}")
+            refuse(f"bad frame range: frame_start {start}, frame_end {end}, frame_step {step}")
         scene.frame_start = start  # may push frame_end up; set frame_end after it
         scene.frame_end = end
         scene.frame_step = step
@@ -143,7 +179,31 @@ def main():
     else:
         frames = [int(f) for f in spec["frames"]]
         if not frames:
-            fail("spec.frames is empty")
+            refuse("spec.frames is empty")
+    if walk is not None:
+        last = cfb_walk.last_frame(walk, scene)
+        if min(frames) < 1 or max(frames) > last:
+            refuse(f"frames {min(frames)}-{max(frames)} are outside the walk (frames 1-{last})")
+        # every frame of the span plus one on each side: frame_step and motion blur see the path's
+        # own motion, and a frame looks the same whichever chunk renders it
+        try:
+            cfb_walk.apply(scene, walk, range(min(frames) - 1, max(frames) + 2), scene.camera)
+        except cfb_walk.WalkError as exc:
+            refuse(str(exc))
+        result["walk"] = {"keys": len(walk["keys"]), "fps": scene.render.fps / scene.render.fps_base, "frames": [frames[0], frames[-1]]}
+    return scene, fmt, frames, result, output_dir
+
+
+def main():
+    args = parse_args()
+    try:
+        scene, fmt, frames, result, output_dir = setup(args)
+    except (TypeError, ValueError, OverflowError) as exc:
+        # a value of the wrong type or out of range (an unknown engine or format, "samples": "abc"):
+        # every host would fail the same way
+        refuse(f"bad spec: {type(exc).__name__}: {exc}")
+
+    t_all = time.perf_counter()
 
     if fmt == "FFMPEG":
         path = scene.render.frame_path(frame=scene.frame_start)

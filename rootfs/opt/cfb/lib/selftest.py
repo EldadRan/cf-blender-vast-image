@@ -3,8 +3,6 @@
 1. Cycles on every GPU backend that has a device (OptiX, then CUDA), two renders each: the first
    includes loading the kernels, the second is warm.
 2. EEVEE: one still and a short H.264 preview video (Blender's own ffmpeg), on the GPU's OpenGL.
---cpu (the CPU image's default; the checks live in rootfs-cpu/.../selftest_cpu.py): no GPU. Cycles on the CPU, Cycles + OpenImageDenoise, Workbench,
-EEVEE on software OpenGL (Mesa llvmpipe), the CPU model and the thread count Blender sees.
 Prints one JSON line "CFB_SELFTEST {...}". Exit 0 = pass, 1 = fail. No silent CPU fallback:
 without --allow-cpu, no GPU = fail, and EEVEE on a software renderer (llvmpipe) = fail.
 """
@@ -27,7 +25,6 @@ def parse_args():
                    help="auto = every GPU backend found (OptiX and CUDA)")
     p.add_argument("--require-optix", action="store_true", help="fail when no OptiX device is found")
     p.add_argument("--allow-cpu", action="store_true", help="pass on CPU / software GL (machines without a GPU)")
-    p.add_argument("--cpu", action="store_true", help="CPU image: Cycles CPU, OIDN, Workbench, EEVEE on software GL")
     p.add_argument("--no-eevee", action="store_true", help="skip the EEVEE still and video")
     p.add_argument("--size", type=int, default=256)
     p.add_argument("--samples", type=int, default=32)
@@ -157,16 +154,6 @@ def main():
     result["resolution"], result["samples"] = [args.size, args.size], args.samples
     errors = []
 
-    if args.cpu:
-        # CPU image: no GPU expected. Software GL is the point here, not a failure.
-        args.allow_cpu, args.device = True, "CPU"
-        result["variant"] = "cpu"
-        try:
-            import selftest_cpu  # only in the CPU image (rootfs-cpu)
-        except ImportError:
-            print("CFB_SELFTEST " + json.dumps({"ok": False, "errors": ["--cpu needs the CPU image (selftest_cpu.py)"]}), flush=True)
-            sys.exit(1)
-        result["cpu"] = selftest_cpu.cpu_info(scene)
     if args.device == "auto":
         backends = [b for b in cfb_gpu.BACKENDS if result["devices"].get(b)]
     elif args.device == "CPU":
@@ -191,11 +178,6 @@ def main():
     cpu_ok = any(e["backend"] == "CPU" and e["ok"] for e in result["cycles"])
     result["backend"] = gpu_ok[0] if gpu_ok else ("CPU" if cpu_ok else None)
 
-    if args.cpu:
-        if not selftest_cpu.oidn(scene, args, result, still):
-            errors.append(result["oidn"].get("error", "OIDN failed"))
-        if not selftest_cpu.workbench(scene, args, result, still):
-            errors.append(result["workbench"].get("error", "Workbench failed"))
     if not args.no_eevee and not eevee(scene, args, result):
         errors.append(result["eevee"].get("error", "EEVEE failed"))
 

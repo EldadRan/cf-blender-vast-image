@@ -1,7 +1,5 @@
 *
 !rootfs/
-!rootfs-cuda/
-!rootfs-cpu/
 !requirements-base.txt
 !requirements-base.lock
 **/__pycache__
