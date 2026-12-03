@@ -6,17 +6,21 @@ input (fields read by name; anything else is ignored):
     blend    signed GET (https) of the packed .blend
     walk     optional: signed GET of a walk JSON (render_job.py, "Walk")
     spec     the render spec: an object, or a signed GET of one (render_job.py)
-    output   {"prefix": "cf/.../<request id>/", "bucket": "...", "endpoint": "https://<account>.r2.cloudflarestorage.com",
-              "access_key_id": "...", "secret_access_key": "...", "session_token": "...", "region": "auto"}
-             CF's write-only credential, scoped to the prefix (PutObject + the multipart actions)
-    attempt  optional attempt number; job["attempt"] (top level, set by Pilot: 1, 2, ...) comes
-             first. Without either, the folder is named after the Vast instance (CONTAINER_ID):
-             Pilot rents a new instance for every attempt
+    output   {"endpoint": "https://<account>.r2.cloudflarestorage.com", "bucket": "...",
+              "prefix": "cf/.../<request id>/", "access_key_id": "...", "secret_access_key": "...",
+              "session_token": "..."}
+             CF's write-only credential (PutObject + the multipart actions), scoped to the prefix.
+             Region is always "auto" (a "region" field is accepted and ignored). Its expiry is not
+             sent: outputs are uploaded as soon as each is written, not all at the end.
+job["attempt"] (top level, set by Pilot: 1, 2, ...; else input.attempt) goes into the report only.
+Keys are deterministic: <prefix><output path>, e.g. <prefix>frames/f_0001.png, depending only on
+the job, so a rerun of the same request writes the same keys (CF's recovery relies on it).
 Steps: download the .blend (and walk, spec), refuse a .blend saved by another Blender major.minor,
-run cfb-render, upload every output under <prefix>/attempt-<n>/ (multipart above
-CFB_MULTIPART_THRESHOLD bytes, default 64 MiB), return the files with sizes and sha256, the
-render result and the timings.
-Result "status": ok | refused (the input is wrong; another host would refuse it too) | error.
+run cfb-render, upload each frame as soon as it is written (videos and render_result.json at the
+end; multipart above CFB_MULTIPART_THRESHOLD bytes, default 64 MiB), return the files with sizes
+and sha256, the render result and the timings.
+Result "status": ok | refused (the input is wrong; another host would refuse it too) | error
+(an expired credential is error with "credential expired" in the message).
 
 The input holds a credential and signed links: it is never logged, printed or saved, and every
 error text is scrubbed of those values before it is returned or printed.
@@ -30,8 +34,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
-import uuid
+from concurrent.futures import ThreadPoolExecutor
 
 # VMW's agent may run under another Python 3.11 than /venv/main (Vast's boot runs
 # PROVISIONING_SCRIPT in its provisioner venv): the handler's libraries live in /venv/main.
@@ -50,6 +55,10 @@ class Refused(Exception):
 
 class Failed(Exception):
     """Anything else: another attempt (another host) may succeed."""
+
+
+class CredentialExpired(Failed):
+    """The scoped storage credential ran out before the outputs were stored."""
 
 
 class Secrets:
@@ -101,28 +110,12 @@ def _progress(job, data):
         pass
 
 
-def _proc1_env(name):
-    v = os.environ.get(name)
-    if v:
-        return v
-    try:
-        with open("/proc/1/environ", "rb") as fh:
-            for item in fh.read().split(b"\0"):
-                if item.startswith(name.encode() + b"="):
-                    return item.split(b"=", 1)[1].decode()
-    except OSError:
-        pass
-    return None
-
-
-def attempt_name(job, inp):
-    for v in (job.get("attempt"), inp.get("attempt")):   # Pilot sends job["attempt"] (1, 2, ...)
+def attempt_number(job, inp):
+    """job["attempt"] (Pilot), else input.attempt; None when neither is a positive int. Report only."""
+    for v in (job.get("attempt"), inp.get("attempt")):
         if isinstance(v, int) and not isinstance(v, bool) and v >= 1:
-            return f"attempt-{v}"
-    cid = _proc1_env("CONTAINER_ID")
-    if cid and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", cid):
-        return f"attempt-{cid}"
-    return f"attempt-{uuid.uuid4().hex[:12]}"
+            return v
+    return None
 
 
 def download(url, dest, what):
@@ -193,7 +186,8 @@ def _child_env():
             if not re.search(r"TOKEN|KEY|SECRET|PASSWORD|CREDENTIAL", k, re.I)}
 
 
-def render(job, blend, spec_path, out_dir):
+def render(job, blend, spec_path, out_dir, uploader):
+    """Run cfb-render; each frame goes to the uploader as soon as Blender has written it."""
     cmd = [CFB_RENDER, "--blend", blend, "--spec", spec_path, "--output-dir", out_dir]
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
                             errors="replace", env=_child_env())
@@ -202,15 +196,19 @@ def render(job, blend, spec_path, out_dir):
         for line in proc.stdout:
             sys.stdout.write(line)
             tail = (tail + [line.rstrip()])[-30:]
-            m = re.match(r"\[cfb-render\] frame (-?\d+) ->", line)
+            m = re.match(r"\[cfb-render\] frame (-?\d+) -> (.+)$", line.rstrip("\n"))
             if m:
                 done += 1
+                uploader.submit(m.group(2))
                 _progress(job, {"phase": "render", "frame": int(m.group(1)), "frames_done": done})
-        rc = proc.wait()
+            if uploader.failed():   # e.g. the credential expired: rendering on is wasted GPU time
+                break
+        rc = proc.wait() if not uploader.failed() else None
     finally:
-        if proc.poll() is None:   # this loop failed: Blender must not keep the GPU (or the work dir)
+        if proc.poll() is None:   # stopped early or this loop failed: Blender must not keep the GPU
             proc.kill()
             proc.wait()
+    uploader.raise_failure()
     reason = next((ln.split(": ", 1)[1] for ln in reversed(tail)
                    if ln.startswith(("[cfb-render] REFUSED:", "[cfb-render] FAILED:"))), None)
     if rc == 3:
@@ -230,7 +228,7 @@ def s3_client(out):
     from botocore.config import Config
     endpoint = out["endpoint"]
     return boto3.client(
-        "s3", endpoint_url=endpoint, region_name=out.get("region") or "auto",
+        "s3", endpoint_url=endpoint, region_name="auto",
         aws_access_key_id=out["access_key_id"], aws_secret_access_key=out["secret_access_key"],
         aws_session_token=out.get("session_token") or None,
         config=Config(signature_version="s3v4", retries={"max_attempts": 5, "mode": "standard"},
@@ -246,47 +244,98 @@ def _sha256(path):
     return h.hexdigest()
 
 
+_EXPIRED = re.compile(r"expired|ExpiredToken|TokenRefreshRequired|RequestExpired", re.I)
+
+
+def _upload_error(rel, exc):
+    code = getattr(exc, "response", {}).get("Error", {}).get("Code", "") if hasattr(exc, "response") else ""
+    text = f"{code} {exc}"
+    if _EXPIRED.search(text):
+        return CredentialExpired(f"credential expired while storing {rel} ({code or type(exc).__name__})")
+    return Failed(f"upload of {rel} failed: {type(exc).__name__}: {exc}")
+
+
+class Uploader:
+    """Uploads files under out_dir to <key_prefix><relative path>, in the background, one at a time
+    (multipart inside a file). The first failure stops further uploads."""
+
+    def __init__(self, client, bucket, key_prefix, out_dir, job=None):
+        from boto3.s3.transfer import TransferConfig
+        self.client, self.bucket, self.key_prefix, self.out_dir, self.job = client, bucket, key_prefix, out_dir, job
+        self.threshold = max(_env_int("CFB_MULTIPART_THRESHOLD", 64 * MIB), 5 * MIB)
+        part = max(_env_int("CFB_MULTIPART_PART", 64 * MIB), 5 * MIB)
+        self.tc = TransferConfig(multipart_threshold=self.threshold, multipart_chunksize=part, max_concurrency=4)
+        self.pool = ThreadPoolExecutor(max_workers=1)
+        self.lock = threading.Lock()
+        self.files, self.submitted, self.error = {}, set(), None
+
+    def failed(self):
+        return self.error is not None
+
+    def raise_failure(self):
+        if self.error is not None:
+            raise self.error
+
+    def submit(self, path):
+        path = os.path.realpath(path)
+        if not path.startswith(os.path.realpath(self.out_dir) + os.sep) or path in self.submitted:
+            return
+        self.submitted.add(path)
+        self.pool.submit(self._upload, path)
+
+    def _upload(self, path):
+        if self.error is not None:
+            return
+        rel = os.path.relpath(path, os.path.realpath(self.out_dir)).replace(os.sep, "/")
+        key = self.key_prefix + rel
+        try:
+            size = os.path.getsize(path)
+            ctype = mimetypes.guess_type(path)[0] or "application/octet-stream"
+            self.client.upload_file(path, self.bucket, key, ExtraArgs={"ContentType": ctype}, Config=self.tc)
+        except Exception as exc:  # noqa: BLE001 - scrubbed by the caller
+            with self.lock:
+                self.error = self.error or _upload_error(rel, exc)
+            return
+        with self.lock:
+            self.files[rel] = {"name": rel, "key": key, "bytes": size, "sha256": _sha256(path),
+                               "multipart": size >= self.threshold, "content_type": ctype}
+            n = len(self.files)
+        if self.job is not None:
+            _progress(self.job, {"phase": "upload", "file": rel, "files_done": n})
+
+    def finish(self):
+        """Upload whatever is left (videos, then render_result.json last); wait; return the files."""
+        rest = []
+        for root, _, names in os.walk(self.out_dir):
+            rest += [os.path.join(root, n) for n in sorted(names)]
+        rest.sort(key=lambda p: (os.path.basename(p) == "render_result.json", p))
+        for p in rest:
+            if os.path.basename(p) == "render_result.json":
+                self.pool.shutdown(wait=True)          # the result file lands after every output
+                self.pool = ThreadPoolExecutor(max_workers=1)
+            self.submit(p)
+        self.pool.shutdown(wait=True)
+        self.raise_failure()
+        return sorted(self.files.values(), key=lambda f: f["name"])
+
+    def close(self):
+        self.pool.shutdown(wait=True, cancel_futures=True)
+
+
 def upload_dir(client, bucket, key_prefix, out_dir, job=None):
     """Every file under out_dir to <key_prefix><relative path>, render_result.json last."""
-    from boto3.s3.transfer import TransferConfig
-    threshold = max(_env_int("CFB_MULTIPART_THRESHOLD", 64 * MIB), 5 * MIB)
-    part = max(_env_int("CFB_MULTIPART_PART", 64 * MIB), 5 * MIB)
-    tc = TransferConfig(multipart_threshold=threshold, multipart_chunksize=part, max_concurrency=4)
-    paths = []
-    for root, _, names in os.walk(out_dir):
-        paths += [os.path.join(root, n) for n in sorted(names)]
-    paths.sort(key=lambda p: (os.path.basename(p) == "render_result.json", p))
-    files = []
-    for i, p in enumerate(paths):
-        rel = os.path.relpath(p, out_dir).replace(os.sep, "/")
-        key = key_prefix + rel
-        size = os.path.getsize(p)
-        ctype = mimetypes.guess_type(p)[0] or "application/octet-stream"
-        try:
-            client.upload_file(p, bucket, key, ExtraArgs={"ContentType": ctype}, Config=tc)
-        except Exception as exc:  # noqa: BLE001 - scrubbed by the caller
-            raise Failed(f"upload of {rel} failed: {type(exc).__name__}: {exc}") from None
-        files.append({"name": rel, "key": key, "bytes": size, "sha256": _sha256(p),
-                      "multipart": size >= threshold, "content_type": ctype})
-        if job is not None:
-            _progress(job, {"phase": "upload", "files_done": i + 1, "files": len(paths)})
-    return files
+    return Uploader(client, bucket, key_prefix, out_dir, job).finish()
 
 
 def _copy_output(out):
-    """The output fields, by name, type-checked. Raises Refused."""
+    """The output fields, by name, type-checked. Raises Refused. A "region" is ignored (always "auto")."""
     if not isinstance(out, dict):
         raise Refused("input.output must be an object")
     o = {}
-    for k in ("prefix", "bucket", "endpoint", "access_key_id", "secret_access_key"):
+    for k in ("endpoint", "bucket", "prefix", "access_key_id", "secret_access_key", "session_token"):
         v = out.get(k)
         if not isinstance(v, str) or not v:
             raise Refused(f"input.output.{k} is missing")
-        o[k] = v
-    for k in ("session_token", "region"):
-        v = out.get(k)
-        if v is not None and not isinstance(v, str):
-            raise Refused(f"input.output.{k} must be a string")
         o[k] = v
     if not (o["endpoint"].startswith("https://") or (_allow_http() and o["endpoint"].startswith("http://"))):
         raise Refused("input.output.endpoint must be an https URL")
@@ -321,8 +370,8 @@ def handler(job):
             _check_url(spec_in, "spec")
         elif not isinstance(spec_in, dict):
             raise Refused("input.spec must be an object or a signed URL")
-        attempt = attempt_name(job, inp)
-        key_prefix = f"{out['prefix']}{attempt}/"
+        attempt = attempt_number(job, inp)
+        key_prefix = out["prefix"]   # deterministic keys: no per-attempt folder
 
         work = tempfile.mkdtemp(prefix="cfb-job-", dir=os.environ.get("CFB_WORK_DIR") or None)
         blend_path, out_dir = os.path.join(work, "scene.blend"), os.path.join(work, "out")
@@ -357,14 +406,17 @@ def handler(job):
             json.dump(spec, fh)
 
         _progress(job, {"phase": "render"})
+        uploader = Uploader(s3_client(out), out["bucket"], key_prefix, out_dir, job)
         t = time.perf_counter()
-        result = render(job, blend_path, spec_path, out_dir)
-        timings["render_s"] = round(time.perf_counter() - t, 3)
-
-        _progress(job, {"phase": "upload"})
-        t = time.perf_counter()
-        files = upload_dir(s3_client(out), out["bucket"], key_prefix, out_dir, job)
-        timings["upload_s"] = round(time.perf_counter() - t, 3)
+        try:
+            result = render(job, blend_path, spec_path, out_dir, uploader)
+            timings["render_s"] = round(time.perf_counter() - t, 3)
+            _progress(job, {"phase": "upload"})
+            t = time.perf_counter()
+            files = uploader.finish()
+            timings["upload_after_render_s"] = round(time.perf_counter() - t, 3)
+        finally:
+            uploader.close()
         timings["total_s"] = round(time.perf_counter() - t0, 3)
         for fr in result.get("frames", []):
             fr["path"] = os.path.relpath(fr["path"], out_dir)

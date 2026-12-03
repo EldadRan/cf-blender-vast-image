@@ -153,8 +153,13 @@ echo "== VMW handler, end to end (local S3, files served over http, fake signed 
 cp "$d/job/scene.blend" "$d/srv/scene.blend"; cp "$d/job/scene_z.blend" "$d/srv/scene_z.blend"; cp "$d/job/walk.json" "$d/srv/walk.json"
 printf 'BLENDER17-01v0501' >"$d/srv/old.blend"; head -c 4096 /dev/zero >>"$d/srv/old.blend"
 cat >"$d/job/run_handler.py" <<'PY'
-import json, os, sys, boto3, hashlib
+import json, os, sys, types, boto3, hashlib
 from botocore.config import Config
+from botocore.exceptions import ClientError
+events = []   # what VMW's agent would receive: runpod.serverless.progress_update
+rp, rs = types.ModuleType("runpod"), types.ModuleType("runpod.serverless")
+rs.progress_update = lambda job, data: events.append(data)
+rp.serverless = rs; sys.modules["runpod"], sys.modules["runpod.serverless"] = rp, rs
 import handler
 cfg = json.load(open("/job/cfg.json"))
 ep, secret = cfg["endpoint"], cfg["secret"]
@@ -173,6 +178,19 @@ def job(blend, walk=True, attempt=7):   # attempt at the job's top level, as Pil
     return j
 out = {}
 r = handler.handler(job("scene.blend")); out["ok"] = r
+# each frame is stored before the next one is rendered (VMW's progress shows it)
+seq = [("u", e.get("file")) if e.get("phase") == "upload" and e.get("file") else ("r", e.get("frame")) for e in events if "file" in e or "frame" in e]
+out["streamed"] = seq.index(("u", "frames/f_0002.png")) < seq.index(("r", 3)) if ("u", "frames/f_0002.png") in seq and ("r", 3) in seq else seq
+r2 = handler.handler(job("scene.blend", attempt=2))
+out["same_keys"] = r2.get("status") == "ok" and [f["key"] for f in r2["files"]] == [f["key"] for f in r["files"]] and r2["attempt"] == 2
+j = job("scene.blend", walk=False); del j["input"]["output"]["session_token"]
+out["nosession"] = handler.handler(j)
+class Expired:
+    def upload_file(self, *a, **k):
+        raise ClientError({"Error": {"Code": "ExpiredToken", "Message": "The provided token has expired."}}, "PutObject")
+real = handler.s3_client; handler.s3_client = lambda o: Expired()
+out["expired"] = handler.handler(job("scene.blend", walk=False))
+handler.s3_client = real
 if r.get("status") == "ok":
     out["checks"] = []
     for f in r["files"]:
@@ -199,10 +217,15 @@ res=$(sed -n 's/^HANDLER-RESULT //p' "$d/logh")
 q() { python3 -c 'import json,sys; r=json.loads(sys.argv[1]); print(eval(sys.argv[2]))' "$res" "$1" 2>/dev/null; }
 [[ $rc -eq 0 && "$(q 'r["ok"]["status"]')" == ok ]] && ok "handler: ok" || { bad "handler run (rc $rc): $(q 'r["ok"]')"; tail -25 "$d/logh"; }
 [[ "$(q 'sorted(f["name"] for f in r["ok"]["files"])')" == "['frames/f_0002.png', 'frames/f_0003.png', 'render_result.json']" ]] \
-    && [[ "$(q 'all(f["key"].startswith("cf/org/app/2026/12/03/req1/attempt-7/") for f in r["ok"]["files"])')" == True ]] \
-    && ok "handler: files under <prefix>/attempt-7/, render_result.json included" || bad "handler files: $(q '[f["key"] for f in r["ok"]["files"]]')"
+    && [[ "$(q '[f["key"] for f in r["ok"]["files"]][0]')" == cf/org/app/2026/12/03/req1/frames/f_0002.png && "$(q 'r["ok"]["attempt"]')" == 7 ]] \
+    && ok "handler: keys are <prefix><output path>; attempt 7 (job[\"attempt\"]) only in the report" || bad "handler files: $(q '[f["key"] for f in r["ok"]["files"]]') attempt $(q 'r["ok"].get("attempt")')"
+[[ "$(q 'r["same_keys"]')" == True ]] && ok "handler: a rerun (attempt 2) writes the same keys" || bad "deterministic keys"
+[[ "$(q 'r["streamed"]')" == True ]] && ok "handler: frame 2 was stored before frame 3 rendered" || bad "streaming upload: $(q 'r["streamed"]')"
+[[ "$(q 'r["nosession"]["status"]')" == refused ]] && ok "handler: output without session_token refused" || bad "no session_token: $(q 'r["nosession"]')"
+[[ "$(q 'r["expired"]["status"]')" == error ]] && grep -q 'credential expired' <<<"$(q 'r["expired"]["error"]')" \
+    && ok "handler: an expired credential is an error saying so" || bad "expired: $(q 'r["expired"]')"
 [[ "$(q 'all(r["checks"]) and len(r["checks"]) == 3')" == True ]] && ok "handler: uploaded bytes match the reported sha256 and size" || bad "handler checksums"
-[[ "$(q 'sorted(r["ok"]["timings"])')" == "['download_s', 'render_s', 'total_s', 'upload_s']" && "$(q 'r["ok"]["render"]["walk"]["frames"]')" == "[2, 3]" ]] \
+[[ "$(q 'sorted(r["ok"]["timings"])')" == "['download_s', 'render_s', 'total_s', 'upload_after_render_s']" && "$(q 'r["ok"]["render"]["walk"]["frames"]')" == "[2, 3]" ]] \
     && ok "handler: timings, and the walk drove frames 2-3" || bad "handler timings/walk: $(q 'r["ok"]["timings"]') $(q 'r["ok"]["render"].get("walk")')"
 [[ "$(q 'r["zstd"]')" == ok ]] && ok "handler: a compressed (zstd) .blend passes the version check" || bad "zstd blend: $(q 'r["zstd"]')"
 [[ "$(q 'r["old"]["status"]')" == refused ]] && grep -q 'saved by Blender 5.1; this image runs 5.2' <<<"$(q 'r["old"]["error"]')" \

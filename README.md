@@ -77,29 +77,31 @@ any other command runs as given.
 | `blend` | signed GET (https) of the packed .blend (zstd or gzip compression is fine) |
 | `walk` | optional: signed GET of a walk JSON (below) |
 | `spec` | the render spec (an object, or a signed GET of one); see "Render jobs" |
-| `output` | `{"prefix", "bucket", "endpoint", "access_key_id", "secret_access_key", "session_token", "region"}`: CF's write-only credential scoped to the prefix (PutObject and the four multipart actions), `region` `auto`; it lives for the start window + the execution timeout + 30 min |
-| `attempt` | optional attempt number; `job["attempt"]` (top level of the job, set by Pilot: 1, 2, ...) wins |
+| `output` | `{"endpoint", "bucket", "prefix", "access_key_id", "secret_access_key", "session_token"}`, all required: CF's write-only credential scoped to the prefix (PutObject and the four multipart actions). The region is always `auto` (a `region` field is accepted and ignored). The expiry is not sent (CF: max(600 s, its estimate + 300 s) from submit) |
+| `attempt` | optional; `job["attempt"]` (top level of the job, set by Pilot: 1, 2, ...) wins. Report only |
 
 Steps: download the .blend (and walk, spec) → read the Blender version from the .blend header and
 **refuse a .blend saved by another major.minor** than the image's (checked again by Blender after
-loading) → `cfb-render` → upload every output under `<prefix>/attempt-<n>/` (`render_result.json`
-last; multipart above `CFB_MULTIPART_THRESHOLD` bytes, default 64 MiB, parts of `CFB_MULTIPART_PART`,
-default 64 MiB) → return:
+loading) → `cfb-render`, **uploading each frame as soon as it is written** (the credential's expiry is not
+known, so nothing waits for the end; videos and `render_result.json` go last; multipart above
+`CFB_MULTIPART_THRESHOLD` bytes, default 64 MiB, parts of `CFB_MULTIPART_PART`, default 64 MiB) → return:
 
-    {"status": "ok", "attempt": "attempt-2", "prefix": "<prefix>/attempt-2/",
-     "files": [{"name": "frames/f_0001.png", "key": "...", "bytes": 123, "sha256": "...", "multipart": false,
-                "content_type": "image/png"}, ...],
+    {"status": "ok", "attempt": 2, "prefix": "<prefix>",
+     "files": [{"name": "frames/f_0001.png", "key": "<prefix>frames/f_0001.png", "bytes": 123, "sha256": "...",
+                "multipart": false, "content_type": "image/png"}, ...],
      "blend": {"bytes": ..., "sha256": "...", "blender": "5.2"},
      "render": {... render_result.json: engine, backend, devices, frames with seconds ...},
-     "timings": {"download_s": ..., "render_s": ..., "upload_s": ..., "total_s": ...},
+     "timings": {"download_s": ..., "render_s": ..., "upload_after_render_s": ..., "total_s": ...},
      "phase_seconds": {... the same ...}, "execution_ms": ..., "image": "<IMAGE_TAG>", "blender": "5.2.5"}
 
-`attempt-<n>`: `job["attempt"]` (Pilot sends it), else `input.attempt`, else the Vast instance
-(`attempt-<CONTAINER_ID>`, unique per rental; a random id without one).
+**Keys are deterministic**: `<prefix><output path>` (`spec.output.path` with the frame number), so the same
+request run twice writes the same keys; CF's recovery relies on that. The attempt number appears only in
+the report.
 
 `"status": "refused"` (with `error`) means the input is wrong and another host would refuse it too: a
 missing or malformed field, a link that answers 4xx, a .blend of another Blender version, a bad spec or walk
-(`cfb-render` exit 3). `"status": "error"` is everything else (no GPU, network, upload), worth another attempt.
+(`cfb-render` exit 3). `"status": "error"` is everything else (no GPU, network, upload), worth another attempt;
+an expired credential says `credential expired` and stops the render at once.
 Progress goes to `runpod.serverless.progress_update` (VMW's agent replaces it): `download`, `render` per
 frame, `upload` per file.
 
