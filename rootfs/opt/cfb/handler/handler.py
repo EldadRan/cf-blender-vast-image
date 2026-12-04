@@ -174,8 +174,10 @@ class Progress:
             pct = min(100, int(self.dl_done * 100 / self.dl_total))
             d.update(bytes_total=self.dl_total, percent=pct,
                      message=f"Downloading the scene: {_mb(self.dl_done)} of {_mb(self.dl_total)} ({pct}%)")
+        elif self.dl_done == 0:
+            d.update(percent=0, message="Downloading the scene")
         else:
-            d["message"] = f"Downloading the scene: {_mb(self.dl_done)}"
+            d["message"] = f"Downloading the scene: {_mb(self.dl_done)}"   # size unknown: no percent
         self._send(d, force)
 
     # render ---------------------------------------------------------------
@@ -570,13 +572,30 @@ def _kill_group(pgid, wait_s=5.0):
         pass
     end = time.monotonic() + wait_s
     while time.monotonic() < end:
+        if not _group_alive(pgid):
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def _group_alive(pgid):
+    """Any process of this group still running? Zombies (dead, waiting to be reaped) do not count."""
+    try:
+        pids = [p for p in os.listdir("/proc") if p.isdigit()]
+    except OSError:   # no /proc: ask the kernel (counts zombies too)
         try:
             os.killpg(pgid, 0)
-        except ProcessLookupError:
             return True
         except OSError:
             return False
-        time.sleep(0.05)
+    for p in pids:
+        try:
+            with open(f"/proc/{p}/stat", "rb") as fh:
+                rest = fh.read().rsplit(b")", 1)[1].split()   # after "pid (comm)": state ppid pgrp ...
+        except (OSError, IndexError):
+            continue
+        if len(rest) > 2 and int(rest[2]) == pgid and rest[0] != b"Z":
+            return True
     return False
 
 
