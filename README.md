@@ -25,7 +25,7 @@ Services that need Blender on a CPU host build their own image.
     ./build.sh                 # linux/amd64: cf-blender-5.2.5-render:sha-<commit> and :local
     ./build.sh --sizes         # also print the size of each layer
     ./build.sh --base IMAGE    # another base image (add --build-arg VENV_PYTHON=... if its venv differs)
-    ./tests/run.sh             # container tests, no GPU needed (36 checks)
+    ./tests/run.sh             # container tests, no GPU needed (37 checks)
     ./tests/local.sh           # everything this machine can run, recorded for CI (below)
 
 build.sh never pushes. Publishing is `publish.sh`'s job, run by CI.
@@ -102,8 +102,17 @@ the report.
 missing or malformed field, a link that answers 4xx, a .blend of another Blender version, a bad spec or walk
 (`cfb-render` exit 3). `"status": "error"` is everything else (no GPU, network, upload), worth another attempt;
 an expired credential says `credential expired` and stops the render at once.
-Progress goes to `runpod.serverless.progress_update` (VMW's agent replaces it): `download`, `render` per
-frame, `upload` per file.
+Progress goes to `runpod.serverless.progress_update` (VMW's agent replaces it). Every update has `phase`
+(`download` | `render` | `upload` | `done`), a one-line `message` and numbers, at most one every 10 s plus
+one at every phase change and every finished frame, with no links, keys or paths:
+
+    {"phase": "render", "message": "Rendering frame 7 of 24 (27%), 38 s per frame, about 11 min left",
+     "frame": 7, "frames_done": 6, "frames_total": 24, "percent": 27, "sample": 128, "samples": 256,
+     "s_per_frame": 38.0, "eta_s": 665, "elapsed_s": 247, "files_stored": 6}
+
+`download`: `bytes_done`, `bytes_total`, `percent`. `upload` (after the render; frames are stored while it
+runs, counted in `files_stored`): `files_done`, `files_total`, `bytes_done`. The current sample comes from
+Blender's render stats, relayed by `render_job.py` as `[cfb-render] sample <frame> <n>/<m>`.
 
 **Secrets**: the input holds signed links and a credential. The handler reads the fields by name, never
 logs, prints or saves the input, scrubs every secret value (and any URL's query string) from its error
