@@ -118,7 +118,8 @@ Blender's render stats, relayed by `render_job.py` as `[cfb-render] sample <fram
 Each call starts with `reset()` (well under a second): it kills a process group an interrupted earlier job left running and
 removes stale `cfb-job-*`/`cfb-encode-*` work dirs. Each job has its own work dir, Blender process (in its own process
 group, killed with anything it started when the job ends), storage client, progress and secrets; the result
-carries `job_index` and the `reset` report. Kept between jobs: only Blender's OptiX/CUDA kernel cache on disk.
+carries `job_index` and the `reset` report. Kept between jobs: only the GPU driver's kernel and shader caches on disk (OptiX, CUDA, EEVEE's GL), which
+should make a reused machine's first render start faster (not measured yet).
 
 **Secrets**: the input holds signed links and a credential. The handler reads the fields by name, never
 logs, prints or saves the input, scrubs every secret value (and any URL's query string) from its error
