@@ -25,7 +25,7 @@ Services that need Blender on a CPU host build their own image.
     ./build.sh                 # linux/amd64: cf-blender-5.2.5-render:sha-<commit> and :local
     ./build.sh --sizes         # also print the size of each layer
     ./build.sh --base IMAGE    # another base image (add --build-arg VENV_PYTHON=... if its venv differs)
-    ./tests/run.sh             # container tests, no GPU needed (39 checks)
+    ./tests/run.sh             # container tests, no GPU needed (40 checks)
     ./tests/local.sh           # everything this machine can run, recorded for CI (below)
 
 build.sh never pushes. Publishing is `publish.sh`'s job, run by CI.
@@ -113,6 +113,12 @@ one at every phase change and every finished frame, with no links, keys or paths
 `download`: `bytes_done`, `bytes_total`, `percent`. `upload` (after the render; frames are stored while it
 runs, counted in `files_stored`): `files_done`, `files_total`, `bytes_done`. The current sample comes from
 Blender's render stats, relayed by `render_job.py` as `[cfb-render] sample <frame> <n>/<m>`.
+
+**Reuse**: one process may run many jobs, one at a time (Pilot gives a machine the next job of the same image).
+Each call starts with `reset()` (well under a second): it kills a process group an interrupted earlier job left running and
+removes stale `cfb-job-*`/`cfb-encode-*` work dirs. Each job has its own work dir, Blender process (in its own process
+group, killed with anything it started when the job ends), storage client, progress and secrets; the result
+carries `job_index` and the `reset` report. Kept between jobs: only Blender's OptiX/CUDA kernel cache on disk.
 
 **Secrets**: the input holds signed links and a credential. The handler reads the fields by name, never
 logs, prints or saves the input, scrubs every secret value (and any URL's query string) from its error
