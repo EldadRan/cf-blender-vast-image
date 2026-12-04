@@ -132,6 +132,7 @@ class Progress:
 
     def __init__(self, job, clock=time.monotonic):
         self.job, self.clock = job, clock
+        self.t0 = clock()
         self.phase, self.last = None, None
         self.lock = threading.Lock()
         # download
@@ -151,6 +152,7 @@ class Progress:
 
     def _send(self, data, force):
         now = self.clock()
+        data.setdefault("elapsed_s", round(now - self.t0))   # since the job started, in every phase
         with self.lock:
             changed = data["phase"] != self.phase
             if not (force or changed or self.last is None or now - self.last >= self.THROTTLE_S):
@@ -207,7 +209,6 @@ class Progress:
         frac = (self.sample / self.samples) if (self.sample and self.samples) else 0.0
         current = min(done + 1, total) if total else done + 1
         d = {"phase": "render", "frame": self.frame, "frames_done": done, "frames_total": total,
-             "elapsed_s": round(now - self.r_start) if self.r_start else 0,
              "files_stored": self.files_done}
         if self.sample is not None:
             d.update(sample=self.sample, samples=self.samples)
@@ -245,7 +246,7 @@ class Progress:
     def upload_update(self, files_total, force=False):
         self.files_total = files_total
         d = {"phase": "upload", "files_done": self.files_done, "files_total": files_total,
-             "bytes_done": self.up_bytes,
+             "bytes_done": self.up_bytes, "percent": min(100, int(self.files_done * 100 / files_total)) if files_total else 100,
              "message": f"Storing the results: {self.files_done} of {files_total} files ({_mb(self.up_bytes)})"}
         self._send(d, force)
 
@@ -253,7 +254,7 @@ class Progress:
         n = sum(f["bytes"] for f in files)
         vids = [f for f in files if "video_seconds" in f]
         extra = "".join(f", a {v['video_seconds']:g} s video" for v in vids)
-        self._send({"phase": "done", "files_done": len(files), "files_total": len(files), "bytes_done": n,
+        self._send({"phase": "done", "percent": 100, "files_done": len(files), "files_total": len(files), "bytes_done": n,
                     "frames_done": frames,
                     "message": f"Done: {frames} frame{'s' if frames != 1 else ''} rendered{extra}, {len(files)} files stored ({_mb(n)})"},
                    True)
@@ -386,11 +387,13 @@ def render(job, blend, spec_path, out_dir, uploader, progress):
                 break
         rc = proc.wait() if not uploader.failed() else None
     finally:
-        if proc.poll() is None:   # stopped early or this loop failed: Blender must not keep the GPU
-            _kill_group(proc.pid)
-            proc.wait()
-        _kill_group(proc.pid)     # anything Blender left behind (an ffmpeg encode)
-        _STATE["pgid"] = None
+        # stopped early, failed or done: Blender and anything it started (an ffmpeg encode) end here
+        if not _kill_group(proc.pid):
+            _STATE["reuse_bad"] = _STATE["stuck"] = "a render process could not be killed"
+        else:
+            _STATE["pgid"] = None
+        if proc.poll() is None:
+            proc.wait(timeout=5)
     uploader.raise_failure()
     reason = next((ln.split(": ", 1)[1] for ln in reversed(tail)
                    if ln.startswith(("[cfb-render] REFUSED:", "[cfb-render] FAILED:"))), None)
@@ -402,6 +405,11 @@ def render(job, blend, spec_path, out_dir, uploader, progress):
     except (OSError, ValueError):
         result = None
     if rc != 0 or result is None:
+        text = (reason or "") + " " + " ".join(tail)
+        if rc is not None and rc < 0:
+            _STATE["reuse_bad"] = f"Blender was killed by signal {-rc} (out of memory?)"
+        elif (g := _GPU_BAD.search(text)):
+            _STATE["reuse_bad"] = f"GPU problem: {g.group(0)}"
         raise Failed(reason or f"cfb-render exited with code {rc}: " + " | ".join(tail[-5:]))
     return result
 
@@ -536,19 +544,45 @@ def _copy_output(out):
     return o
 
 
+def _stored(uploader):
+    """What a failed job had already stored under its prefix (listed, so nothing is unaccounted for)."""
+    if uploader is None:
+        return []
+    with uploader.lock:
+        return sorted(uploader.files.values(), key=lambda f: f["name"])
+
+
 # One process may run many jobs (Pilot reuses a machine for the next job of the same image).
 # Nothing of a job outlives its call: each call starts with reset() and owns its work dir,
 # Blender process group, storage client, progress and secrets.
-_STATE = {"pgid": None, "jobs": 0}
+_STATE = {"pgid": None, "jobs": 0, "stuck": None, "reuse_bad": None}
 _WORK_PREFIXES = ("cfb-job-", "cfb-encode-")
 
 
-def _kill_group(pgid):
+def _kill_group(pgid, wait_s=5.0):
+    """SIGKILL a process group and wait until it is gone. Returns True when nothing is left."""
     import signal
     try:
         os.killpg(pgid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError, OSError):
+    except ProcessLookupError:
+        return True
+    except OSError:
         pass
+    end = time.monotonic() + wait_s
+    while time.monotonic() < end:
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            return True
+        except OSError:
+            return False
+        time.sleep(0.05)
+    return False
+
+
+# what makes a machine unfit for another job (Pilot then destroys it instead of reusing it)
+_GPU_BAD = re.compile(r"out of memory|CUDA error|OptiX error|illegal (memory )?address|cudaError|device (is )?lost"
+                      r"|no OptiX or CUDA device found|\bXid\b|\bECC\b", re.I)
 
 
 def reset():
@@ -557,7 +591,8 @@ def reset():
     t = time.perf_counter()
     killed = 0
     if _STATE["pgid"]:
-        _kill_group(_STATE["pgid"])
+        if not _kill_group(_STATE["pgid"]):
+            _STATE["stuck"] = "a render process of an earlier job could not be killed"
         _STATE["pgid"], killed = None, 1
     removed = 0
     for root in {tempfile.gettempdir(), os.environ.get("CFB_WORK_DIR") or tempfile.gettempdir()}:
@@ -576,10 +611,20 @@ def handler(job):
     t0 = time.perf_counter()
     rs = reset()
     _STATE["jobs"] += 1
+    _STATE["reuse_bad"] = None
     secrets = Secrets()
-    work = None
+    work = uploader = None
     timings = {}
+
+    def common(status, output, files):
+        """The fields every result has (Pilot's handler contract v1)."""
+        bad = _STATE["reuse_bad"] or _STATE["stuck"]
+        return {"status": status, "output": output, "files": files, "job_index": _STATE["jobs"],
+                "reset_ms": rs["ms"], "reset": rs, "reuse": {"ok": True} if not bad else {"ok": False, "reason": bad}}
+
     try:
+        if _STATE["stuck"]:
+            raise Failed(f"not started: {_STATE['stuck']}")
         if not isinstance(job, dict) or not isinstance(job.get("input"), dict):
             raise Refused("job.input must be an object")
         inp = job["input"]
@@ -637,14 +682,11 @@ def handler(job):
         uploader = Uploader(s3_client(out), out["bucket"], key_prefix, out_dir, job, progress)
         progress.render_start()
         t = time.perf_counter()
-        try:
-            result = render(job, blend_path, spec_path, out_dir, uploader, progress)
-            timings["render_s"] = round(time.perf_counter() - t, 3)
-            t = time.perf_counter()
-            files = uploader.finish()
-            timings["upload_after_render_s"] = round(time.perf_counter() - t, 3)
-        finally:
-            uploader.close()
+        result = render(job, blend_path, spec_path, out_dir, uploader, progress)
+        timings["render_s"] = round(time.perf_counter() - t, 3)
+        t = time.perf_counter()
+        files = uploader.finish()
+        timings["upload_after_render_s"] = round(time.perf_counter() - t, 3)
         timings["total_s"] = round(time.perf_counter() - t0, 3)
         for fr in result.get("frames", []):
             fr["path"] = os.path.relpath(fr["path"], out_dir)
@@ -656,7 +698,7 @@ def handler(job):
                     f.update(video_seconds=vid["seconds"], video_frames=vid["frames"], video_fps=vid["fps"])
         result.pop("blend", None)
         progress.done(files, progress.frames_total or progress.frames_done)
-        return {"status": "ok", "attempt": attempt, "job_index": _STATE["jobs"], "reset": rs, "prefix": key_prefix, "files": files,
+        return {**common("ok", result, files), "attempt": attempt, "prefix": key_prefix,
                 "blend": {"bytes": blend_bytes, "sha256": blend_sha, "blender": f"{have[0]}.{have[1]}"},
                 "render": result, "timings": timings, "phase_seconds": dict(timings),
                 "execution_ms": round(timings["total_s"] * 1000),
@@ -664,13 +706,17 @@ def handler(job):
     except Refused as exc:
         msg = secrets.scrub(exc)
         print(f"[cfb-handler] REFUSED: {msg}", file=sys.stderr, flush=True)
-        return {"status": "refused", "error": msg, "timings": timings, "job_index": _STATE["jobs"], "reset": rs}
+        return {**common("refused", {}, _stored(uploader)), "error": msg, "timings": timings}
     except Exception as exc:  # noqa: BLE001 - reported as an error result, never a traceback
         msg = secrets.scrub(f"{exc}" if isinstance(exc, Failed) else f"{type(exc).__name__}: {exc}")
+        if not isinstance(exc, Failed):   # a bug or an unexpected state: do not trust this process again
+            _STATE["reuse_bad"] = _STATE["reuse_bad"] or f"internal error ({type(exc).__name__})"
         print(f"[cfb-handler] FAILED: {msg}", file=sys.stderr, flush=True)
         timings["total_s"] = round(time.perf_counter() - t0, 3)
-        return {"status": "error", "error": msg, "timings": timings, "job_index": _STATE["jobs"], "reset": rs,
+        return {**common("error", {}, _stored(uploader)), "error": msg, "timings": timings,
                 "execution_ms": round(timings["total_s"] * 1000)}
     finally:
+        if uploader is not None:
+            uploader.close()
         if work:
             shutil.rmtree(work, ignore_errors=True)

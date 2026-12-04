@@ -230,6 +230,12 @@ class Expired:
 real = handler.s3_client; handler.s3_client = lambda o: Expired()
 out["expired"] = handler.handler(job("scene.blend", walk=False))
 handler.s3_client = real
+jg = job("scene.blend", walk=False); jg["input"]["spec"] = dict(jg["input"]["spec"], device="auto")   # no GPU here
+out["gpu"] = handler.handler(jg)
+keys = ("status", "output", "files", "reuse", "job_index", "reset_ms")
+out["contract"] = {k: all(x in res for x in keys) for k, res in (("ok", r), ("refused", out["nosession"]), ("error", out["expired"]))}
+out["contract"]["elapsed_everywhere"] = all("elapsed_s" in e and "percent" in e for e in events if e.get("phase") in ("download", "upload", "done"))
+handler.s3_client = real
 out["zstd"] = handler.handler(job("scene_z.blend", walk=False, attempt=8))["status"]
 out["old"] = handler.handler(job("old.blend", walk=False))
 out["missing"] = handler.handler(job("nope.blend", walk=False))
@@ -260,6 +266,10 @@ q() { python3 -c 'import json,sys; r=json.loads(sys.argv[1]); print(eval(sys.arg
    && "$(q 'r["reuse"]["after_all"]["processes_left"] == [] and r["reuse"]["after_all"]["work_dirs_left"] == [] and r["reuse"]["after_all"]["jobs"] >= 6')" == True ]] \
     && ok "reuse: many jobs in one process; reset stops a leftover process and removes stale work ($(q 'r["reuse"]["reset"]["ms"]') ms); nothing left after the last job" \
     || bad "reuse: $(q 'r["reuse"]')"
+[[ "$(q 'all(r["contract"].values()) and r["ok"]["reuse"] == {"ok": True} and r["expired"]["reuse"] == {"ok": True}')" == True \
+   && "$(q 'r["gpu"]["status"] == "error" and r["gpu"]["reuse"]["ok"] is False')" == True ]] \
+    && ok "contract v1: status/output/files/reuse/job_index/reset_ms in every result; a lost GPU says reuse false ($(q 'r["gpu"]["reuse"]["reason"]'))" \
+    || bad "contract: $(q 'r["contract"]') gpu $(q 'r["gpu"].get("reuse")') ok $(q 'r["ok"].get("reuse")')"
 [[ "$(q 'r["same_keys"]')" == True ]] && ok "handler: a rerun (attempt 2) writes the same keys" || bad "deterministic keys"
 [[ "$(q 'r["streamed"]')" == True ]] && ok "handler: frame 2 was stored before the render ended" || bad "streaming upload: $(q 'r["streamed"]')"
 [[ "$(q 'r["video"]["file"]')" == "{'name': 'walk_0002-0003.mp4', 'video_seconds': 0.2, 'video_frames': 2, 'video_fps': 10.0}" \
