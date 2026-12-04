@@ -110,6 +110,148 @@ def _progress(job, data):
         pass
 
 
+def _mb(n):
+    return f"{n / 1e6:.1f} MB" if n < 1e9 else f"{n / 1e9:.2f} GB"
+
+
+def _left(s):
+    s = max(0, int(round(s)))
+    if s < 90:
+        return f"about {s} s left"
+    if s < 7200:
+        return f"about {round(s / 60)} min left"
+    return f"about {s // 3600} h {round((s % 3600) / 60)} min left"
+
+
+class Progress:
+    """Self-explaining progress for VMW (runpod.serverless.progress_update): every update has
+    "phase" (download | render | upload | done), a one-line "message" and numbers. At most one
+    update every THROTTLE_S seconds, plus one at every phase change and every finished frame.
+    Holds no links, keys or paths: only output names and numbers."""
+    THROTTLE_S = 10.0
+
+    def __init__(self, job, clock=time.monotonic):
+        self.job, self.clock = job, clock
+        self.phase, self.last = None, None
+        self.lock = threading.Lock()
+        # download
+        self.dl_done = self.dl_total = 0
+        self.dl_unknown = False
+        # render
+        self.r_start = None
+        self.frames_total = None
+        self.video = False
+        self.frames_done = 0
+        self.frame = None
+        self.sample = self.samples = None
+        self.durations, self.frame_t0 = [], None
+        # upload (during and after the render)
+        self.files_done = self.files_total = 0
+        self.up_bytes = 0
+
+    def _send(self, data, force):
+        now = self.clock()
+        with self.lock:
+            changed = data["phase"] != self.phase
+            if not (force or changed or self.last is None or now - self.last >= self.THROTTLE_S):
+                return
+            self.phase, self.last = data["phase"], now
+        _progress(self.job, data)
+
+    # download -------------------------------------------------------------
+    def download_add(self, total):
+        if total is None:
+            self.dl_unknown = True
+        else:
+            self.dl_total += total
+
+    def download_bytes(self, n, force=False):
+        self.dl_done += n
+        d = {"phase": "download", "bytes_done": self.dl_done}
+        if self.dl_total and not self.dl_unknown:
+            pct = min(100, int(self.dl_done * 100 / self.dl_total))
+            d.update(bytes_total=self.dl_total, percent=pct,
+                     message=f"Downloading the scene: {_mb(self.dl_done)} of {_mb(self.dl_total)} ({pct}%)")
+        else:
+            d["message"] = f"Downloading the scene: {_mb(self.dl_done)}"
+        self._send(d, force)
+
+    # render ---------------------------------------------------------------
+    def render_start(self):
+        self.r_start = self.frame_t0 = self.clock()
+        self.render_update(force=True)
+
+    def plan(self, frames_total, samples, video=False):
+        self.frames_total, self.samples, self.video = frames_total, samples, video
+
+    def render_frame(self, frame):
+        """Blender started rendering `frame` (a "Fra:" line)."""
+        if frame != self.frame:
+            self.frame, self.sample = frame, None
+
+    def render_sample(self, sample, samples):
+        self.sample, self.samples = sample, samples
+        self.render_update()
+
+    def frame_finished(self, frame):
+        now = self.clock()
+        self.durations.append(now - self.frame_t0)
+        self.frame_t0 = now
+        self.frames_done += 1
+        self.frame, self.sample = frame, None
+        self.render_update(force=True)
+
+    def render_update(self, force=False):
+        now = self.clock()
+        total, done = self.frames_total, self.frames_done
+        frac = (self.sample / self.samples) if (self.sample and self.samples) else 0.0
+        current = min(done + 1, total) if total else done + 1
+        d = {"phase": "render", "frame": self.frame, "frames_done": done, "frames_total": total,
+             "elapsed_s": round(now - self.r_start) if self.r_start else 0,
+             "files_stored": self.files_done}
+        if self.sample is not None:
+            d.update(sample=self.sample, samples=self.samples)
+        parts = [f"Rendering frame {current} of {total}" if total else f"Rendering frame {current}"]
+        if total:
+            pct = min(100, int((done + frac) * 100 / total))
+            d["percent"] = pct
+            parts[0] += f" ({pct}%)"
+        if self.durations:
+            spf = sum(self.durations) / len(self.durations)
+            d["s_per_frame"] = round(spf, 1)
+            parts.append(f"{spf:.0f} s per frame")
+            if total:
+                eta = max(0.0, (total - done - frac) * spf)
+                d["eta_s"] = round(eta)
+                parts.append(_left(eta))
+        elif self.sample is not None and self.samples:
+            parts.append(f"sample {self.sample} of {self.samples}")
+        if done >= (total or 1) and done:
+            parts = [f"Rendered {done} frame{'s' if done != 1 else ''}, finishing"]
+        d["message"] = ", ".join(parts)
+        self._send(d, force)
+
+    # upload ---------------------------------------------------------------
+    def file_stored(self, size):
+        with self.lock:
+            self.files_done += 1
+            self.up_bytes += size
+
+    def upload_update(self, files_total, force=False):
+        self.files_total = files_total
+        d = {"phase": "upload", "files_done": self.files_done, "files_total": files_total,
+             "bytes_done": self.up_bytes,
+             "message": f"Storing the results: {self.files_done} of {files_total} files ({_mb(self.up_bytes)})"}
+        self._send(d, force)
+
+    def done(self, files, frames):
+        n = sum(f["bytes"] for f in files)
+        self._send({"phase": "done", "files_done": len(files), "files_total": len(files), "bytes_done": n,
+                    "frames_done": frames,
+                    "message": f"Done: {frames} frame{'s' if frames != 1 else ''} rendered, {len(files)} files stored ({_mb(n)})"},
+                   True)
+
+
 def attempt_number(job, inp):
     """job["attempt"] (Pilot), else input.attempt; None when neither is a positive int. Report only."""
     for v in (job.get("attempt"), inp.get("attempt")):
@@ -118,7 +260,7 @@ def attempt_number(job, inp):
     return None
 
 
-def download(url, dest, what):
+def download(url, dest, what, progress=None):
     """Stream `url` to `dest`; returns (bytes, sha256). A missing, expired or wrong link (400, 401,
     403, 404, 410): refused. Anything else (network, 408, 429, 5xx): retried, then failed."""
     import requests
@@ -131,11 +273,16 @@ def download(url, dest, what):
                 if r.status_code != 200:
                     raise Failed(f"input.{what}: HTTP {r.status_code}")
                 h, n = hashlib.sha256(), 0
+                if progress is not None:
+                    cl = r.headers.get("Content-Length")
+                    progress.download_add(int(cl) if cl and cl.isdigit() else None)
                 with open(dest, "wb") as fh:
                     for chunk in r.iter_content(CHUNK):
                         fh.write(chunk)
                         h.update(chunk)
                         n += len(chunk)
+                        if progress is not None:
+                            progress.download_bytes(len(chunk))
                 return n, h.hexdigest()
         except Refused:
             raise
@@ -186,7 +333,16 @@ def _child_env():
             if not re.search(r"TOKEN|KEY|SECRET|PASSWORD|CREDENTIAL", k, re.I)}
 
 
-def render(job, blend, spec_path, out_dir, uploader):
+_PLAN = re.compile(r"\[cfb-render\] plan (\{.*\})\s*$")
+_FRA = re.compile(r"\bFra:(\d+)\b")
+_SAMPLE = re.compile(r"\bSample (\d+)/(\d+)\b|\bRendering (\d+) / (\d+) samples\b")
+
+
+def plan_is_video(progress):
+    return progress.video
+
+
+def render(job, blend, spec_path, out_dir, uploader, progress):
     """Run cfb-render; each frame goes to the uploader as soon as Blender has written it."""
     cmd = [CFB_RENDER, "--blend", blend, "--spec", spec_path, "--output-dir", out_dir]
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
@@ -200,7 +356,24 @@ def render(job, blend, spec_path, out_dir, uploader):
             if m:
                 done += 1
                 uploader.submit(m.group(2))
-                _progress(job, {"phase": "render", "frame": int(m.group(1)), "frames_done": done})
+                progress.frame_finished(int(m.group(1)))
+            elif (p := _PLAN.match(line)):
+                try:
+                    plan = json.loads(p.group(1))
+                    progress.plan(plan.get("frames_total"), plan.get("samples"), bool(plan.get("video")))
+                except ValueError:
+                    pass
+            else:
+                f = _FRA.search(line)
+                if f:
+                    fra = int(f.group(1))
+                    if progress.frame is not None and fra != progress.frame and plan_is_video(progress):
+                        progress.frame_finished(progress.frame)   # a video: frames end when the next starts
+                    progress.render_frame(fra)
+                s = _SAMPLE.search(line)
+                if s:
+                    a, b = (s.group(1), s.group(2)) if s.group(1) else (s.group(3), s.group(4))
+                    progress.render_sample(int(a), int(b))
             if uploader.failed():   # e.g. the credential expired: rendering on is wasted GPU time
                 break
         rc = proc.wait() if not uploader.failed() else None
@@ -259,9 +432,11 @@ class Uploader:
     """Uploads files under out_dir to <key_prefix><relative path>, in the background, one at a time
     (multipart inside a file). The first failure stops further uploads."""
 
-    def __init__(self, client, bucket, key_prefix, out_dir, job=None):
+    def __init__(self, client, bucket, key_prefix, out_dir, job=None, progress=None):
         from boto3.s3.transfer import TransferConfig
         self.client, self.bucket, self.key_prefix, self.out_dir, self.job = client, bucket, key_prefix, out_dir, job
+        self.progress = progress or Progress(job)
+        self.in_upload_phase = False
         self.threshold = max(_env_int("CFB_MULTIPART_THRESHOLD", 64 * MIB), 5 * MIB)
         part = max(_env_int("CFB_MULTIPART_PART", 64 * MIB), 5 * MIB)
         self.tc = TransferConfig(multipart_threshold=self.threshold, multipart_chunksize=part, max_concurrency=4)
@@ -301,7 +476,9 @@ class Uploader:
                                "multipart": size >= self.threshold, "content_type": ctype}
             n = len(self.files)
         if self.job is not None:
-            _progress(self.job, {"phase": "upload", "file": rel, "files_done": n})
+            self.progress.file_stored(size)
+            if self.in_upload_phase:
+                self.progress.upload_update(len(self.submitted))
 
     def finish(self):
         """Upload whatever is left (videos, then render_result.json last); wait; return the files."""
@@ -309,6 +486,9 @@ class Uploader:
         for root, _, names in os.walk(self.out_dir):
             rest += [os.path.join(root, n) for n in sorted(names)]
         rest.sort(key=lambda p: (os.path.basename(p) == "render_result.json", p))
+        self.in_upload_phase = True
+        pending = {os.path.realpath(p) for p in rest} | self.submitted
+        self.progress.upload_update(len(pending), force=True)
         for p in rest:
             if os.path.basename(p) == "render_result.json":
                 self.pool.shutdown(wait=True)          # the result file lands after every output
@@ -375,9 +555,10 @@ def handler(job):
 
         work = tempfile.mkdtemp(prefix="cfb-job-", dir=os.environ.get("CFB_WORK_DIR") or None)
         blend_path, out_dir = os.path.join(work, "scene.blend"), os.path.join(work, "out")
-        _progress(job, {"phase": "download"})
+        progress = Progress(job)
+        progress.download_bytes(0, force=True)
         t = time.perf_counter()
-        blend_bytes, blend_sha = download(blend_url, blend_path, "blend")
+        blend_bytes, blend_sha = download(blend_url, blend_path, "blend", progress)
         if isinstance(spec_in, str):
             download(spec_in, os.path.join(work, "spec.json"), "spec")
             try:
@@ -405,13 +586,12 @@ def handler(job):
         with open(spec_path, "w", encoding="utf-8") as fh:
             json.dump(spec, fh)
 
-        _progress(job, {"phase": "render"})
-        uploader = Uploader(s3_client(out), out["bucket"], key_prefix, out_dir, job)
+        uploader = Uploader(s3_client(out), out["bucket"], key_prefix, out_dir, job, progress)
+        progress.render_start()
         t = time.perf_counter()
         try:
-            result = render(job, blend_path, spec_path, out_dir, uploader)
+            result = render(job, blend_path, spec_path, out_dir, uploader, progress)
             timings["render_s"] = round(time.perf_counter() - t, 3)
-            _progress(job, {"phase": "upload"})
             t = time.perf_counter()
             files = uploader.finish()
             timings["upload_after_render_s"] = round(time.perf_counter() - t, 3)
@@ -421,6 +601,7 @@ def handler(job):
         for fr in result.get("frames", []):
             fr["path"] = os.path.relpath(fr["path"], out_dir)
         result.pop("blend", None)
+        progress.done(files, progress.frames_total or progress.frames_done)
         return {"status": "ok", "attempt": attempt, "prefix": key_prefix, "files": files,
                 "blend": {"bytes": blend_bytes, "sha256": blend_sha, "blender": f"{have[0]}.{have[1]}"},
                 "render": result, "timings": timings, "phase_seconds": dict(timings),

@@ -161,6 +161,7 @@ rp, rs = types.ModuleType("runpod"), types.ModuleType("runpod.serverless")
 rs.progress_update = lambda job, data: events.append(data)
 rp.serverless = rs; sys.modules["runpod"], sys.modules["runpod.serverless"] = rp, rs
 import handler
+handler.Progress.THROTTLE_S = 0   # every update, so the test sees the sample lines
 cfg = json.load(open("/job/cfg.json"))
 ep, secret = cfg["endpoint"], cfg["secret"]
 admin = boto3.client("s3", endpoint_url=ep, aws_access_key_id="admin", aws_secret_access_key="admin", region_name="us-east-1")
@@ -183,9 +184,18 @@ if r.get("status") == "ok":
     for f in r["files"]:
         body = admin.get_object(Bucket="cf-working", Key=f["key"])["Body"].read()
         out["checks"].append(hashlib.sha256(body).hexdigest() == f["sha256"] and len(body) == f["bytes"])
-# each frame is stored before the next one is rendered (VMW's progress shows it)
-seq = [("u", e.get("file")) if e.get("phase") == "upload" and e.get("file") else ("r", e.get("frame")) for e in events if "file" in e or "frame" in e]
-out["streamed"] = seq.index(("u", "frames/f_0002.png")) < seq.index(("r", 3)) if ("u", "frames/f_0002.png") in seq and ("r", 3) in seq else seq
+# each frame is stored before the render ends: the last frame's update already counts one stored file
+fin = [e for e in events if e.get("phase") == "render" and e.get("frames_done") == 2]
+out["streamed"] = bool(fin) and fin[0]["files_stored"] >= 1
+phases = [e["phase"] for e in events]
+out["progress"] = {
+    "all_have_message": all(isinstance(e.get("message"), str) and e["message"] and "phase" in e for e in events),
+    "order": [p for i, p in enumerate(phases) if i == 0 or phases[i - 1] != p],
+    "sample_seen": any(e.get("sample") and e.get("samples") for e in events),
+    "totals": any(e.get("frames_total") == 2 and "percent" in e for e in events),
+    "download_pct": any(e.get("phase") == "download" and e.get("percent") == 100 for e in events),
+    "clean": not any(s in json.dumps(events) for s in ("http", "/tmp", secret, "cfb-job")),
+    "example": next((e["message"] for e in events if e.get("phase") == "render" and e.get("s_per_frame")), None)}
 r2 = handler.handler(job("scene.blend", attempt=2))
 out["same_keys"] = r2.get("status") == "ok" and [f["key"] for f in r2["files"]] == [f["key"] for f in r["files"]] and r2["attempt"] == 2
 j = job("scene.blend", walk=False); del j["input"]["output"]["session_token"]
@@ -220,7 +230,10 @@ q() { python3 -c 'import json,sys; r=json.loads(sys.argv[1]); print(eval(sys.arg
     && [[ "$(q '[f["key"] for f in r["ok"]["files"]][0]')" == cf/org/app/2026/12/03/req1/frames/f_0002.png && "$(q 'r["ok"]["attempt"]')" == 7 ]] \
     && ok "handler: keys are <prefix><output path>; attempt 7 (job[\"attempt\"]) only in the report" || bad "handler files: $(q '[f["key"] for f in r["ok"]["files"]]') attempt $(q 'r["ok"].get("attempt")')"
 [[ "$(q 'r["same_keys"]')" == True ]] && ok "handler: a rerun (attempt 2) writes the same keys" || bad "deterministic keys"
-[[ "$(q 'r["streamed"]')" == True ]] && ok "handler: frame 2 was stored before frame 3 rendered" || bad "streaming upload: $(q 'r["streamed"]')"
+[[ "$(q 'r["streamed"]')" == True ]] && ok "handler: frame 2 was stored before the render ended" || bad "streaming upload: $(q 'r["streamed"]')"
+[[ "$(q 'r["progress"]["all_have_message"] and r["progress"]["order"] == ["download", "render", "upload", "done"] and r["progress"]["sample_seen"] and r["progress"]["totals"] and r["progress"]["download_pct"] and r["progress"]["clean"]')" == True ]] \
+    && ok "progress: phases download, render, upload, done; messages, totals, Blender samples; no links or paths ($(q 'r["progress"]["example"]'))" \
+    || bad "progress: $(q 'r["progress"]')"
 [[ "$(q 'r["nosession"]["status"]')" == refused ]] && ok "handler: output without session_token refused" || bad "no session_token: $(q 'r["nosession"]')"
 [[ "$(q 'r["expired"]["status"]')" == error ]] && grep -q 'credential expired' <<<"$(q 'r["expired"]["error"]')" \
     && ok "handler: an expired credential is an error saying so" || bad "expired: $(q 'r["expired"]')"

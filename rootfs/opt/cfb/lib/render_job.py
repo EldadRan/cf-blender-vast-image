@@ -203,6 +203,10 @@ def main():
         # every host would fail the same way
         refuse(f"bad spec: {type(exc).__name__}: {exc}")
 
+    eng = scene.render.engine
+    samples = scene.cycles.samples if eng == "CYCLES" else (scene.eevee.taa_render_samples if eng.startswith("BLENDER_EEVEE") else None)
+    # for the handler's progress: how many frames, how many samples each
+    print("[cfb-render] plan " + json.dumps({"frames_total": len(frames), "samples": samples, "video": fmt == "FFMPEG"}), flush=True)
     t_all = time.perf_counter()
 
     if fmt == "FFMPEG":
