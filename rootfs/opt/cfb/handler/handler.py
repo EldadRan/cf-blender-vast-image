@@ -354,7 +354,8 @@ def render(job, blend, spec_path, out_dir, uploader, progress):
     """Run cfb-render; each frame goes to the uploader as soon as Blender has written it."""
     cmd = [CFB_RENDER, "--blend", blend, "--spec", spec_path, "--output-dir", out_dir]
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
-                            errors="replace", env=_child_env())
+                            errors="replace", env=_child_env(), start_new_session=True)
+    _STATE["pgid"] = proc.pid   # its own process group: Blender and its ffmpeg end together
     tail, done = [], 0
     try:
         for line in proc.stdout:
@@ -386,8 +387,10 @@ def render(job, blend, spec_path, out_dir, uploader, progress):
         rc = proc.wait() if not uploader.failed() else None
     finally:
         if proc.poll() is None:   # stopped early or this loop failed: Blender must not keep the GPU
-            proc.kill()
+            _kill_group(proc.pid)
             proc.wait()
+        _kill_group(proc.pid)     # anything Blender left behind (an ffmpeg encode)
+        _STATE["pgid"] = None
     uploader.raise_failure()
     reason = next((ln.split(": ", 1)[1] for ln in reversed(tail)
                    if ln.startswith(("[cfb-render] REFUSED:", "[cfb-render] FAILED:"))), None)
@@ -533,8 +536,46 @@ def _copy_output(out):
     return o
 
 
+# One process may run many jobs (Pilot reuses a machine for the next job of the same image).
+# Nothing of a job outlives its call: each call starts with reset() and owns its work dir,
+# Blender process group, storage client, progress and secrets.
+_STATE = {"pgid": None, "jobs": 0}
+_WORK_PREFIXES = ("cfb-job-", "cfb-encode-")
+
+
+def _kill_group(pgid):
+    import signal
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+
+
+def reset():
+    """Before every job: stop anything an earlier job left running and remove its work files.
+    Returns {"ms", "killed", "removed"}."""
+    t = time.perf_counter()
+    killed = 0
+    if _STATE["pgid"]:
+        _kill_group(_STATE["pgid"])
+        _STATE["pgid"], killed = None, 1
+    removed = 0
+    for root in {tempfile.gettempdir(), os.environ.get("CFB_WORK_DIR") or tempfile.gettempdir()}:
+        try:
+            names = os.listdir(root)
+        except OSError:
+            continue
+        for n in names:
+            if n.startswith(_WORK_PREFIXES):
+                shutil.rmtree(os.path.join(root, n), ignore_errors=True)
+                removed += 1
+    return {"ms": round((time.perf_counter() - t) * 1000, 1), "killed": killed, "removed": removed}
+
+
 def handler(job):
     t0 = time.perf_counter()
+    rs = reset()
+    _STATE["jobs"] += 1
     secrets = Secrets()
     work = None
     timings = {}
@@ -615,7 +656,7 @@ def handler(job):
                     f.update(video_seconds=vid["seconds"], video_frames=vid["frames"], video_fps=vid["fps"])
         result.pop("blend", None)
         progress.done(files, progress.frames_total or progress.frames_done)
-        return {"status": "ok", "attempt": attempt, "prefix": key_prefix, "files": files,
+        return {"status": "ok", "attempt": attempt, "job_index": _STATE["jobs"], "reset": rs, "prefix": key_prefix, "files": files,
                 "blend": {"bytes": blend_bytes, "sha256": blend_sha, "blender": f"{have[0]}.{have[1]}"},
                 "render": result, "timings": timings, "phase_seconds": dict(timings),
                 "execution_ms": round(timings["total_s"] * 1000),
@@ -623,12 +664,12 @@ def handler(job):
     except Refused as exc:
         msg = secrets.scrub(exc)
         print(f"[cfb-handler] REFUSED: {msg}", file=sys.stderr, flush=True)
-        return {"status": "refused", "error": msg, "timings": timings}
+        return {"status": "refused", "error": msg, "timings": timings, "job_index": _STATE["jobs"], "reset": rs}
     except Exception as exc:  # noqa: BLE001 - reported as an error result, never a traceback
         msg = secrets.scrub(f"{exc}" if isinstance(exc, Failed) else f"{type(exc).__name__}: {exc}")
         print(f"[cfb-handler] FAILED: {msg}", file=sys.stderr, flush=True)
         timings["total_s"] = round(time.perf_counter() - t0, 3)
-        return {"status": "error", "error": msg, "timings": timings,
+        return {"status": "error", "error": msg, "timings": timings, "job_index": _STATE["jobs"], "reset": rs,
                 "execution_ms": round(timings["total_s"] * 1000)}
     finally:
         if work:

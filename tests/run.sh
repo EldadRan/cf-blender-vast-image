@@ -212,7 +212,15 @@ out["progress"] = {
     "download_pct": any(e.get("phase") == "download" and e.get("percent") == 100 for e in events),
     "clean": not any(s in json.dumps(events) for s in ("http", "/tmp", secret, "cfb-job")),
     "example": next((e["message"] for e in events if e.get("phase") == "render" and e.get("s_per_frame")), None)}
+# a reused container: something a crashed earlier job left behind must not survive the next call
+import subprocess as sp_
+os.makedirs("/tmp/cfb-job-stale/out", exist_ok=True)
+stray = sp_.Popen(["sleep", "300"], start_new_session=True)
+handler._STATE["pgid"] = stray.pid
 r2 = handler.handler(job("scene.blend", attempt=2))
+stray_gone = stray.poll() is not None or (stray.wait(timeout=5) is not None)
+out["reuse"] = {"reset": r2.get("reset"), "stray_gone": stray_gone, "stale_dir_gone": not os.path.exists("/tmp/cfb-job-stale"),
+                "job_index": [r.get("job_index"), r2.get("job_index")]}
 out["same_keys"] = r2.get("status") == "ok" and [f["key"] for f in r2["files"]] == [f["key"] for f in r["files"]] and r2["attempt"] == 2
 j = job("scene.blend", walk=False); del j["input"]["output"]["session_token"]
 out["nosession"] = handler.handler(j)
@@ -232,6 +240,9 @@ c = handler.s3_client({"endpoint": ep, "access_key_id": "a", "secret_access_key"
 files = handler.upload_dir(c, "cf-working", "cf/mp/attempt-1/", "/tmp/big")
 etag = admin.head_object(Bucket="cf-working", Key="cf/mp/attempt-1/sub/big.bin")["ETag"]
 out["multipart"] = {"flag": files[0]["multipart"], "etag_parts": etag.strip('"').split("-")[-1] if "-" in etag else None}
+left = sp_.run("ps -eo comm | grep -E '^(blender|ffmpeg|cfb-render)$' || true", shell=True, capture_output=True, text=True).stdout.split()
+out["reuse"]["after_all"] = {"jobs": handler._STATE["jobs"], "processes_left": left,
+                             "work_dirs_left": [n for n in os.listdir("/tmp") if n.startswith(("cfb-job-", "cfb-encode-"))]}
 print("HANDLER-RESULT " + json.dumps(out))
 PY
 printf '{"endpoint": "http://%s:5000", "srv": "http://%s:8000", "secret": "%s"}' "$s3" "$srv" "$SECRET" >"$d/job/cfg.json"
@@ -245,6 +256,10 @@ q() { python3 -c 'import json,sys; r=json.loads(sys.argv[1]); print(eval(sys.arg
 [[ "$(q 'sorted(f["name"] for f in r["ok"]["files"])')" == "['frames/f_0002.png', 'frames/f_0003.png', 'render_result.json', 'walk_0002-0003.mp4']" ]] \
     && [[ "$(q '[f["key"] for f in r["ok"]["files"]][0]')" == cf/org/app/2026/12/03/req1/frames/f_0002.png && "$(q 'r["ok"]["attempt"]')" == 7 ]] \
     && ok "handler: keys are <prefix><output path>; attempt 7 (job[\"attempt\"]) only in the report" || bad "handler files: $(q '[f["key"] for f in r["ok"]["files"]]') attempt $(q 'r["ok"].get("attempt")')"
+[[ "$(q 'r["reuse"]["stray_gone"] and r["reuse"]["stale_dir_gone"] and r["reuse"]["reset"]["killed"] == 1 and r["reuse"]["job_index"] == [1, 2]')" == True \
+   && "$(q 'r["reuse"]["after_all"]["processes_left"] == [] and r["reuse"]["after_all"]["work_dirs_left"] == [] and r["reuse"]["after_all"]["jobs"] >= 6')" == True ]] \
+    && ok "reuse: many jobs in one process; reset stops a leftover process and removes stale work ($(q 'r["reuse"]["reset"]["ms"]') ms); nothing left after the last job" \
+    || bad "reuse: $(q 'r["reuse"]')"
 [[ "$(q 'r["same_keys"]')" == True ]] && ok "handler: a rerun (attempt 2) writes the same keys" || bad "deterministic keys"
 [[ "$(q 'r["streamed"]')" == True ]] && ok "handler: frame 2 was stored before the render ended" || bad "streaming upload: $(q 'r["streamed"]')"
 [[ "$(q 'r["video"]["file"]')" == "{'name': 'walk_0002-0003.mp4', 'video_seconds': 0.2, 'video_frames': 2, 'video_fps': 10.0}" \
