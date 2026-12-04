@@ -258,7 +258,7 @@ q() { python3 -c 'import json,sys; r=json.loads(sys.argv[1]); print(eval(sys.arg
 [[ "$(q 'r["nosession"]["status"]')" == refused ]] && ok "handler: output without session_token refused" || bad "no session_token: $(q 'r["nosession"]')"
 [[ "$(q 'r["expired"]["status"]')" == error ]] && grep -q 'credential expired' <<<"$(q 'r["expired"]["error"]')" \
     && ok "handler: an expired credential is an error saying so" || bad "expired: $(q 'r["expired"]')"
-[[ "$(q 'all(r["checks"]) and len(r["checks"]) == 3')" == True ]] && ok "handler: uploaded bytes match the reported sha256 and size" || bad "handler checksums"
+[[ "$(q 'all(r["checks"]) and len(r["checks"]) == 4')" == True ]] && ok "handler: uploaded bytes match the reported sha256 and size" || bad "handler checksums"
 [[ "$(q 'sorted(r["ok"]["timings"])')" == "['download_s', 'render_s', 'total_s', 'upload_after_render_s']" && "$(q 'r["ok"]["render"]["walk"]["frames"]')" == "[2, 3]" ]] \
     && ok "handler: timings, and the walk drove frames 2-3" || bad "handler timings/walk: $(q 'r["ok"]["timings"]') $(q 'r["ok"]["render"].get("walk")')"
 [[ "$(q 'r["zstd"]')" == ok ]] && ok "handler: a compressed (zstd) .blend passes the version check" || bad "zstd blend: $(q 'r["zstd"]')"
