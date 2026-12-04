@@ -25,7 +25,7 @@ Services that need Blender on a CPU host build their own image.
     ./build.sh                 # linux/amd64: cf-blender-5.2.5-render:sha-<commit> and :local
     ./build.sh --sizes         # also print the size of each layer
     ./build.sh --base IMAGE    # another base image (add --build-arg VENV_PYTHON=... if its venv differs)
-    ./tests/run.sh             # container tests, no GPU needed (37 checks)
+    ./tests/run.sh             # container tests, no GPU needed (39 checks)
     ./tests/local.sh           # everything this machine can run, recorded for CI (below)
 
 build.sh never pushes. Publishing is `publish.sh`'s job, run by CI.
@@ -103,7 +103,7 @@ missing or malformed field, a link that answers 4xx, a .blend of another Blender
 (`cfb-render` exit 3). `"status": "error"` is everything else (no GPU, network, upload), worth another attempt;
 an expired credential says `credential expired` and stops the render at once.
 Progress goes to `runpod.serverless.progress_update` (VMW's agent replaces it). Every update has `phase`
-(`download` | `render` | `upload` | `done`), a one-line `message` and numbers, at most one every 10 s plus
+(`download` | `render` | `encode` | `upload` | `done`), a one-line `message` and numbers, at most one every 10 s plus
 one at every phase change and every finished frame, with no links, keys or paths:
 
     {"phase": "render", "message": "Rendering frame 7 of 24 (27%), 38 s per frame, about 11 min left",
@@ -131,7 +131,17 @@ container's disk.
      "frame_start": 1, "frame_end": 48, "camera": "Camera", "walk": "walk.json",
      "blender_version": "5.2", "output": {"path": "frames/f_####", "format": "PNG"}}
 
-Writes the frames and `render_result.json` (files, device, seconds per frame). `output.path` must stay
+Writes the frames and `render_result.json` (files, device, seconds per frame, `persistent_data`).
+
+**Frames and a video from one render**: add `"video": {"path": "walk.mp4", "fps": 24, "codec": "H264", "crf": 18}`
+next to an image `output`. After the frames, the image's ffmpeg encodes them (H.264, yuv420p, `+faststart`) as
+`<stem>_<first>-<last>.mp4` (e.g. `walk_0001-0289.mp4`), so the segments of a walk rendered in chunks are
+named by the spec alone; joining them is the caller's job. `fps` defaults to the walk's (else the scene's), `crf`
+to 18. The handler uploads it after the frames and before `render_result.json`, and reports it in `files` with
+`video_seconds`, `video_frames` and `video_fps`; progress shows an `encode` phase.
+
+**Persistent data**: `persistent_data` defaults to on for more than one frame (Cycles keeps the scene between
+frames: a static scene where only the camera moves). `output.path` must stay
 inside `--output-dir`. Video: `"output": {"format": "FFMPEG", "path": "clip", "ffmpeg": {"codec": "H264", "fps": 24}}`.
 `"device": "auto"` needs a GPU (no silent CPU fallback); `"CPU"` renders on the CPU on purpose.
 Exit codes: 0 done, 1 an output is missing, 2 failure (no GPU, crash), 3 refused (bad spec, walk or .blend version).
