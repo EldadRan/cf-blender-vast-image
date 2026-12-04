@@ -32,6 +32,7 @@ Exit codes: 0 all outputs written; 1 some output missing; 2 failure (no GPU, cra
 import argparse
 import json
 import os
+import re
 import sys
 import time
 
@@ -81,6 +82,25 @@ def pick_device(scene, wanted):
     if backend is None:
         fail(f"no {'OptiX or CUDA' if wanted == 'auto' else wanted} device found; set \"device\": \"CPU\" to render on the CPU")
     return backend, names
+
+
+_SAMPLE_RE = re.compile(r"Sample (\d+)/(\d+)")
+
+
+def watch_samples(scene, every_s=2.0):
+    """Print "[cfb-render] sample <frame> <n>/<total>" from Blender's render stats (Blender 5 no
+    longer prints them in background mode): when the frame changes, or at most every `every_s`."""
+    last = {"t": 0.0, "frame": None}
+
+    def on_stats(stats, *_):
+        m = _SAMPLE_RE.search(str(stats))
+        if not m:
+            return
+        now, frame = time.monotonic(), scene.frame_current
+        if frame != last["frame"] or now - last["t"] >= every_s or m.group(1) == m.group(2):
+            last.update(t=now, frame=frame)
+            print(f"[cfb-render] sample {frame} {m.group(1)}/{m.group(2)}", flush=True)
+    bpy.app.handlers.render_stats.append(on_stats)
 
 
 def configure_output(scene, out, output_dir):
@@ -205,8 +225,9 @@ def main():
 
     eng = scene.render.engine
     samples = scene.cycles.samples if eng == "CYCLES" else (scene.eevee.taa_render_samples if eng.startswith("BLENDER_EEVEE") else None)
-    # for the handler's progress: how many frames, how many samples each
+    # for the handler's progress: how many frames, how many samples each, and the current sample
     print("[cfb-render] plan " + json.dumps({"frames_total": len(frames), "samples": samples, "video": fmt == "FFMPEG"}), flush=True)
+    watch_samples(scene)
     t_all = time.perf_counter()
 
     if fmt == "FFMPEG":

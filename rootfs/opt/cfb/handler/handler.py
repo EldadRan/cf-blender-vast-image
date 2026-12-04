@@ -334,8 +334,7 @@ def _child_env():
 
 
 _PLAN = re.compile(r"\[cfb-render\] plan (\{.*\})\s*$")
-_FRA = re.compile(r"\bFra:(\d+)\b")
-_SAMPLE = re.compile(r"\bSample (\d+)/(\d+)\b|\bRendering (\d+) / (\d+) samples\b")
+_SAMPLE = re.compile(r"\[cfb-render\] sample (-?\d+) (\d+)/(\d+)\s*$")   # render_job.watch_samples
 
 
 def plan_is_video(progress):
@@ -363,17 +362,12 @@ def render(job, blend, spec_path, out_dir, uploader, progress):
                     progress.plan(plan.get("frames_total"), plan.get("samples"), bool(plan.get("video")))
                 except ValueError:
                     pass
-            else:
-                f = _FRA.search(line)
-                if f:
-                    fra = int(f.group(1))
-                    if progress.frame is not None and fra != progress.frame and plan_is_video(progress):
-                        progress.frame_finished(progress.frame)   # a video: frames end when the next starts
-                    progress.render_frame(fra)
-                s = _SAMPLE.search(line)
-                if s:
-                    a, b = (s.group(1), s.group(2)) if s.group(1) else (s.group(3), s.group(4))
-                    progress.render_sample(int(a), int(b))
+            elif (s := _SAMPLE.match(line)):
+                fra = int(s.group(1))
+                if progress.frame is not None and fra != progress.frame and plan_is_video(progress):
+                    progress.frame_finished(progress.frame)   # a video: a frame ends when the next starts
+                progress.render_frame(fra)
+                progress.render_sample(int(s.group(2)), int(s.group(3)))
             if uploader.failed():   # e.g. the credential expired: rendering on is wasted GPU time
                 break
         rc = proc.wait() if not uploader.failed() else None
