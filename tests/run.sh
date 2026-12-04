@@ -234,7 +234,8 @@ jg = job("scene.blend", walk=False); jg["input"]["spec"] = dict(jg["input"]["spe
 out["gpu"] = handler.handler(jg)
 keys = ("status", "output", "files", "reuse", "job_index", "reset_ms")
 out["contract"] = {k: all(x in res for x in keys) for k, res in (("ok", r), ("refused", out["nosession"]), ("error", out["expired"]))}
-out["contract"]["elapsed_everywhere"] = all("elapsed_s" in e and "percent" in e for e in events if e.get("phase") in ("download", "upload", "done"))handler.s3_client = real
+out["contract"]["elapsed_everywhere"] = all("elapsed_s" in e and "percent" in e for e in events if e.get("phase") in ("download", "upload", "done"))
+handler.s3_client = real
 out["zstd"] = handler.handler(job("scene_z.blend", walk=False, attempt=8))["status"]
 out["old"] = handler.handler(job("old.blend", walk=False))
 out["missing"] = handler.handler(job("nope.blend", walk=False))
