@@ -95,6 +95,12 @@ sed 's/"samples": 2,/"samples": 2, "blender_version": "5.1",/' "$d/job/spec.json
 out=$(run -v "$d/job:/job" "$IMG" --blend /job/scene.blend --spec /job/spec_v.json --output-dir /job/outv 2>&1); rc=$?
 [[ $rc -eq 3 ]] && grep -q 'saved by Blender 5.2; this job needs 5.1' <<<"$out" && ok "blender_version mismatch: refused after load" || bad "version mismatch in render_job (rc $rc)"
 
+cat >"$d/job/spec_vbad.json" <<'JSON'
+{"engine": "BLENDER_EEVEE", "resolution": [64, 48], "samples": 1, "frame_start": 1, "frame_end": 2,
+ "output": {"path": "v/x", "format": "FFMPEG"}, "video": {"path": "x.mp4"}}
+JSON
+out=$(run -v "$d/job:/job" "$IMG" --blend /job/scene.blend --spec /job/spec_vbad.json --output-dir /job/outvb 2>&1); rc=$?
+[[ $rc -eq 3 ]] && grep -q 'video needs an image output' <<<"$out" && ok "video next to an FFMPEG output: refused" || bad "video + FFMPEG (rc $rc)"
 sed 's/"engine": "CYCLES"/"engine": "CYCLE"/' "$d/job/spec.json" >"$d/job/spec_eng.json"
 out=$(run -v "$d/job:/job" "$IMG" --blend /job/scene.blend --spec /job/spec_eng.json --output-dir /job/oute 2>&1); rc=$?
 [[ $rc -eq 3 ]] && grep -q 'REFUSED: bad spec' <<<"$out" && ok "unknown engine: refused (exit 3), not a crash" || bad "unknown engine (rc $rc): $(grep -E 'REFUSED|FAILED' <<<"$out")"
@@ -170,7 +176,7 @@ except Exception: pass
 def job(blend, walk=True, attempt=7):   # attempt at the job's top level, as Pilot sends it
     inp = {"blend": f"{cfg['srv']}/{blend}?X-Amz-Signature={secret}",
            "spec": {"engine": "CYCLES", "device": "CPU", "resolution": [48, 32], "samples": 1, "frame_start": 2, "frame_end": 3,
-                    "output": {"path": "frames/f_####", "format": "PNG"}},
+                    "output": {"path": "frames/f_####", "format": "PNG"}, "video": {"path": "walk.mp4", "crf": 20}},
            "output": {"prefix": "cf/org/app/2026/12/03/req1/", "bucket": "cf-working", "endpoint": ep,
                       "access_key_id": "AK" + secret, "secret_access_key": "SK" + secret, "session_token": "ST" + secret}}
     if walk: inp["walk"] = f"{cfg['srv']}/walk.json?X-Amz-Signature={secret}"
@@ -187,6 +193,16 @@ if r.get("status") == "ok":
 # each frame is stored before the render ends: the last frame's update already counts one stored file
 fin = [e for e in events if e.get("phase") == "render" and e.get("frames_done") == 2]
 out["streamed"] = bool(fin) and fin[0]["files_stored"] >= 1
+vid = next((f for f in r.get("files", []) if f["name"].endswith(".mp4")), None)
+if vid:
+    open("/tmp/v.mp4", "wb").write(admin.get_object(Bucket="cf-working", Key=vid["key"])["Body"].read())
+    import subprocess
+    probe = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                            "stream=codec_name,pix_fmt,nb_frames,r_frame_rate", "-of", "json", "/tmp/v.mp4"], capture_output=True, text=True).stdout
+    head = open("/tmp/v.mp4", "rb").read(4096)
+    out["video"] = {"file": {k: vid.get(k) for k in ("name", "video_seconds", "video_frames", "video_fps")},
+                    "probe": json.loads(probe)["streams"][0], "faststart": head.find(b"moov") != -1 and head.find(b"moov") < head.find(b"mdat") if b"mdat" in head else head.find(b"moov") != -1,
+                    "persistent": r["render"].get("persistent_data")}
 phases = [e["phase"] for e in events]
 out["progress"] = {
     "all_have_message": all(isinstance(e.get("message"), str) and e["message"] and "phase" in e for e in events),
@@ -226,13 +242,18 @@ docker run --platform linux/amd64 --name "$c" --network "$net" -e CFB_HANDLER_AL
 res=$(sed -n 's/^HANDLER-RESULT //p' "$d/logh")
 q() { python3 -c 'import json,sys; r=json.loads(sys.argv[1]); print(eval(sys.argv[2]))' "$res" "$1" 2>/dev/null; }
 [[ $rc -eq 0 && "$(q 'r["ok"]["status"]')" == ok ]] && ok "handler: ok" || { bad "handler run (rc $rc): $(q 'r["ok"]')"; tail -25 "$d/logh"; }
-[[ "$(q 'sorted(f["name"] for f in r["ok"]["files"])')" == "['frames/f_0002.png', 'frames/f_0003.png', 'render_result.json']" ]] \
+[[ "$(q 'sorted(f["name"] for f in r["ok"]["files"])')" == "['frames/f_0002.png', 'frames/f_0003.png', 'render_result.json', 'walk_0002-0003.mp4']" ]] \
     && [[ "$(q '[f["key"] for f in r["ok"]["files"]][0]')" == cf/org/app/2026/12/03/req1/frames/f_0002.png && "$(q 'r["ok"]["attempt"]')" == 7 ]] \
     && ok "handler: keys are <prefix><output path>; attempt 7 (job[\"attempt\"]) only in the report" || bad "handler files: $(q '[f["key"] for f in r["ok"]["files"]]') attempt $(q 'r["ok"].get("attempt")')"
 [[ "$(q 'r["same_keys"]')" == True ]] && ok "handler: a rerun (attempt 2) writes the same keys" || bad "deterministic keys"
 [[ "$(q 'r["streamed"]')" == True ]] && ok "handler: frame 2 was stored before the render ended" || bad "streaming upload: $(q 'r["streamed"]')"
-[[ "$(q 'r["progress"]["all_have_message"] and r["progress"]["order"] == ["download", "render", "upload", "done"] and r["progress"]["sample_seen"] and r["progress"]["totals"] and r["progress"]["download_pct"] and r["progress"]["clean"]')" == True ]] \
-    && ok "progress: phases download, render, upload, done; messages, totals, Blender samples; no links or paths ($(q 'r["progress"]["example"]'))" \
+[[ "$(q 'r["video"]["file"]')" == "{'name': 'walk_0002-0003.mp4', 'video_seconds': 0.2, 'video_frames': 2, 'video_fps': 10.0}" \
+   && "$(q 'r["video"]["probe"]["codec_name"] + " " + r["video"]["probe"]["pix_fmt"] + " " + r["video"]["probe"]["nb_frames"] + " " + r["video"]["probe"]["r_frame_rate"]')" == "h264 yuv420p 2 10/1" \
+   && "$(q 'r["video"]["faststart"] and r["video"]["persistent"]')" == True ]] \
+    && ok "one job, frames AND a video: walk_0002-0003.mp4 (H.264 yuv420p, 2 frames at the walk's 10 fps, faststart), persistent data on" \
+    || bad "frames + video: $(q 'r.get("video")')"
+[[ "$(q 'r["progress"]["all_have_message"] and r["progress"]["order"] == ["download", "render", "encode", "upload", "done"] and r["progress"]["sample_seen"] and r["progress"]["totals"] and r["progress"]["download_pct"] and r["progress"]["clean"]')" == True ]] \
+    && ok "progress: phases download, render, encode, upload, done; messages, totals, Blender samples; no links or paths ($(q 'r["progress"]["example"]'))" \
     || bad "progress: $(q 'r["progress"]')"
 [[ "$(q 'r["nosession"]["status"]')" == refused ]] && ok "handler: output without session_token refused" || bad "no session_token: $(q 'r["nosession"]')"
 [[ "$(q 'r["expired"]["status"]')" == error ]] && grep -q 'credential expired' <<<"$(q 'r["expired"]["error"]')" \

@@ -13,6 +13,10 @@ job.json (every field optional except where noted):
   "scene": "Scene",                   # scene name; default: the active scene
   "walk": {...} | "walk.json",        # a camera walk (below), inline or a file path (relative to the spec)
   "blender_version": "5.2",           # refuse a .blend saved by another Blender major.minor
+  "persistent_data": true,           # Cycles keeps the scene between frames (default: on for more than one frame)
+  "video": {                          # optional, next to an image "output": the rendered frames also as a video
+    "path": "walk.mp4",               # relative to --output-dir; written as walk_<first>-<last>.mp4 (frame numbers, 4 digits)
+    "fps": 24, "codec": "H264", "crf": 18},   # fps: the walk's, else the scene's; H.264 yuv420p +faststart
   "output": {
     "path": "out/frame_####",         # relative to --output-dir; #### = frame number
     "format": "PNG",                  # PNG | JPEG | OPEN_EXR | TIFF | WEBP | FFMPEG
@@ -33,7 +37,9 @@ import argparse
 import json
 import os
 import re
+import subprocess
 import sys
+import tempfile
 import time
 
 import bpy
@@ -211,13 +217,71 @@ def setup(args):
         except cfb_walk.WalkError as exc:
             refuse(str(exc))
         result["walk"] = {"keys": len(walk["keys"]), "fps": scene.render.fps / scene.render.fps_base, "frames": [frames[0], frames[-1]]}
-    return scene, fmt, frames, result, output_dir
+    # a static scene where only the camera moves: Cycles keeps it between frames
+    persistent = spec.get("persistent_data", len(frames) > 1)
+    if not isinstance(persistent, bool):
+        refuse("persistent_data must be true or false")
+    scene.render.use_persistent_data = persistent
+    result["persistent_data"] = persistent
+    video = parse_video(spec.get("video"), fmt, frames, scene, output_dir)
+    return scene, fmt, frames, result, output_dir, video
+
+
+def parse_video(v, fmt, frames, scene, output_dir):
+    """spec.video -> {"path", "fps", "crf"} or None. The name carries the frame range, so the
+    segments of one walk rendered in chunks are named by the spec alone."""
+    if v is None:
+        return None
+    if not isinstance(v, dict):
+        refuse("video must be an object")
+    if fmt == "FFMPEG":
+        refuse("video needs an image output (PNG, JPEG, ...); output.format FFMPEG already makes a video")
+    path = v.get("path", "video.mp4")
+    if not isinstance(path, str) or not path.endswith(".mp4") or os.path.isabs(path):
+        refuse("video.path must be a relative .mp4 path")
+    if str(v.get("codec", "H264")).upper() != "H264":
+        refuse("video.codec: only H264")
+    fps = v.get("fps", scene.render.fps / scene.render.fps_base)
+    crf = v.get("crf", 18)
+    if isinstance(fps, bool) or not isinstance(fps, (int, float)) or not 1 <= fps <= 240:
+        refuse("video.fps must be a number from 1 to 240")
+    if isinstance(crf, bool) or not isinstance(crf, int) or not 0 <= crf <= 51:
+        refuse("video.crf must be an integer from 0 to 51")
+    stem = path[:-4]
+    full = os.path.normpath(os.path.join(output_dir, f"{stem}_{min(frames):04d}-{max(frames):04d}.mp4"))
+    if not full.startswith(os.path.normpath(output_dir) + os.sep):
+        refuse("video.path escapes --output-dir")
+    return {"path": full, "fps": float(fps), "crf": crf}
+
+
+def encode_video(video, frame_paths):
+    """The rendered frames, in render order, as H.264 yuv420p +faststart with the image's ffmpeg."""
+    print(f"[cfb-render] encode {len(frame_paths)} frames", flush=True)
+    t0 = time.perf_counter()
+    os.makedirs(os.path.dirname(video["path"]), exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="cfb-encode-") as tmp:
+        ext = os.path.splitext(frame_paths[0])[1]
+        for i, p in enumerate(frame_paths):   # numbered links: frame_step and frame lists work too
+            os.symlink(p, os.path.join(tmp, f"{i:06d}{ext}"))
+        if os.path.exists(video["path"]):
+            os.remove(video["path"])
+        cmd = ["ffmpeg", "-nostdin", "-y", "-hide_banner", "-loglevel", "error",
+               "-framerate", f"{video['fps']:g}", "-i", os.path.join(tmp, f"%06d{ext}"),
+               "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2", "-c:v", "libx264", "-preset", "medium",
+               "-crf", str(video["crf"]), "-pix_fmt", "yuv420p", "-movflags", "+faststart", video["path"]]
+        r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode != 0 or not os.path.exists(video["path"]):
+        fail("video encoding failed: " + (r.stderr.strip().splitlines() or ["no output"])[-1])
+    out = {"path": video["path"], "frames": len(frame_paths), "fps": video["fps"],
+           "seconds": round(len(frame_paths) / video["fps"], 3), "encode_s": round(time.perf_counter() - t0, 3)}
+    print(f"[cfb-render] video -> {video['path']}", flush=True)
+    return out
 
 
 def main():
     args = parse_args()
     try:
-        scene, fmt, frames, result, output_dir = setup(args)
+        scene, fmt, frames, result, output_dir, video = setup(args)
     except (TypeError, ValueError, OverflowError) as exc:
         # a value of the wrong type or out of range (an unknown engine or format, "samples": "abc"):
         # every host would fail the same way
@@ -252,9 +316,12 @@ def main():
             result["frames"].append({"frame": f, "path": path, "seconds": round(time.perf_counter() - t0, 3)})
             print(f"[cfb-render] frame {f} -> {path}", flush=True)
         scene.render.filepath = base
+        if video is not None:
+            result["video"] = encode_video(video, [fr["path"] for fr in result["frames"]])
 
     result["total_seconds"] = round(time.perf_counter() - t_all, 3)
-    missing = [fr["path"] for fr in result["frames"] if not os.path.exists(fr["path"])]
+    missing = [fr["path"] for fr in result["frames"] + ([result["video"]] if "video" in result else [])
+               if not os.path.exists(fr["path"])]
     result["ok"] = not missing
     if missing:
         result["missing"] = missing

@@ -231,6 +231,11 @@ class Progress:
         d["message"] = ", ".join(parts)
         self._send(d, force)
 
+    # encode ---------------------------------------------------------------
+    def encode_start(self, frames):
+        self._send({"phase": "encode", "frames": frames, "files_stored": self.files_done,
+                    "message": f"Encoding the video from {frames} frames"}, True)
+
     # upload ---------------------------------------------------------------
     def file_stored(self, size):
         with self.lock:
@@ -246,9 +251,11 @@ class Progress:
 
     def done(self, files, frames):
         n = sum(f["bytes"] for f in files)
+        vids = [f for f in files if "video_seconds" in f]
+        extra = "".join(f", a {v['video_seconds']:g} s video" for v in vids)
         self._send({"phase": "done", "files_done": len(files), "files_total": len(files), "bytes_done": n,
                     "frames_done": frames,
-                    "message": f"Done: {frames} frame{'s' if frames != 1 else ''} rendered, {len(files)} files stored ({_mb(n)})"},
+                    "message": f"Done: {frames} frame{'s' if frames != 1 else ''} rendered{extra}, {len(files)} files stored ({_mb(n)})"},
                    True)
 
 
@@ -334,6 +341,8 @@ def _child_env():
 
 
 _PLAN = re.compile(r"\[cfb-render\] plan (\{.*\})\s*$")
+_ENCODE = re.compile(r"\[cfb-render\] encode (\d+) frames")
+_VIDEO = re.compile(r"\[cfb-render\] video -> (.+)$")
 _SAMPLE = re.compile(r"\[cfb-render\] sample (-?\d+) (\d+)/(\d+)\s*$")   # render_job.watch_samples
 
 
@@ -362,6 +371,10 @@ def render(job, blend, spec_path, out_dir, uploader, progress):
                     progress.plan(plan.get("frames_total"), plan.get("samples"), bool(plan.get("video")))
                 except ValueError:
                     pass
+            elif (e := _ENCODE.match(line)):
+                progress.encode_start(int(e.group(1)))
+            elif (v := _VIDEO.match(line.rstrip("\n"))):
+                uploader.submit(v.group(1))   # after the frames, before render_result.json
             elif (s := _SAMPLE.match(line)):
                 fra = int(s.group(1))
                 if progress.frame is not None and fra != progress.frame and plan_is_video(progress):
@@ -594,6 +607,12 @@ def handler(job):
         timings["total_s"] = round(time.perf_counter() - t0, 3)
         for fr in result.get("frames", []):
             fr["path"] = os.path.relpath(fr["path"], out_dir)
+        if isinstance(result.get("video"), dict):
+            vid = result["video"]
+            vid["path"] = os.path.relpath(vid["path"], out_dir)
+            for f in files:
+                if f["name"] == vid["path"]:
+                    f.update(video_seconds=vid["seconds"], video_frames=vid["frames"], video_fps=vid["fps"])
         result.pop("blend", None)
         progress.done(files, progress.frames_total or progress.frames_done)
         return {"status": "ok", "attempt": attempt, "prefix": key_prefix, "files": files,
