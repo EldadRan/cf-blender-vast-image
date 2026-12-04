@@ -25,7 +25,7 @@ Services that need Blender on a CPU host build their own image.
     ./build.sh                 # linux/amd64: cf-blender-5.2.5-render:sha-<commit> and :local
     ./build.sh --sizes         # also print the size of each layer
     ./build.sh --base IMAGE    # another base image (add --build-arg VENV_PYTHON=... if its venv differs)
-    ./tests/run.sh             # container tests, no GPU needed (40 checks)
+    ./tests/run.sh             # container tests, no GPU needed (41 checks)
     ./tests/local.sh           # everything this machine can run, recorded for CI (below)
 
 build.sh never pushes. Publishing is `publish.sh`'s job, run by CI.
@@ -108,7 +108,9 @@ one at every phase change and every finished frame, with no links, keys or paths
 
     {"phase": "render", "message": "Rendering frame 7 of 24 (27%), 38 s per frame, about 11 min left",
      "frame": 7, "frames_done": 6, "frames_total": 24, "percent": 27, "sample": 128, "samples": 256,
-     "s_per_frame": 38.0, "eta_s": 665, "elapsed_s": 247, "files_stored": 6}
+     "s_per_frame": 38.0, "eta_s": 665, "elapsed_s": 260, "files_stored": 6}
+
+`elapsed_s` counts from the start of the job, in every phase.
 
 `download`: `bytes_done`, `bytes_total`, `percent`. `upload` (after the render; frames are stored while it
 runs, counted in `files_stored`): `files_done`, `files_total`, `bytes_done`. The current sample comes from
@@ -117,8 +119,10 @@ Blender's render stats, relayed by `render_job.py` as `[cfb-render] sample <fram
 **Reuse**: one process may run many jobs, one at a time (Pilot gives a machine the next job of the same image).
 Each call starts with `reset()` (well under a second): it kills a process group an interrupted earlier job left running and
 removes stale `cfb-job-*`/`cfb-encode-*` work dirs. Each job has its own work dir, Blender process (in its own process
-group, killed with anything it started when the job ends), storage client, progress and secrets; the result
-carries `job_index` and the `reset` report. Kept between jobs: only the GPU driver's kernel and shader caches on disk (OptiX, CUDA, EEVEE's GL), which
+group, killed with anything it started when the job ends), storage client, progress and secrets; every result
+(Pilot's handler contract v1) carries `status`, `output` (the render result), `files` (also on a failure: what was
+already stored), `job_index`, `reset_ms` and `reuse`: `{"ok": false, "reason": ...}` when this machine should not get
+another job (a render process that could not be killed, Blender killed by a signal, a GPU error, an internal error). Kept between jobs: only the GPU driver's kernel and shader caches on disk (OptiX, CUDA, EEVEE's GL), which
 should make a reused machine's first render start faster (not measured yet).
 
 **Secrets**: the input holds signed links and a credential. The handler reads the fields by name, never
