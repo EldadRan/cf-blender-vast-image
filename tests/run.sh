@@ -172,7 +172,7 @@ echo "== VMW handler, end to end (local S3, files served over http, fake signed 
 cp "$d/job/scene.blend" "$d/srv/scene.blend"; cp "$d/job/scene_z.blend" "$d/srv/scene_z.blend"; cp "$d/job/walk.json" "$d/srv/walk.json"
 printf 'BLENDER17-01v0501' >"$d/srv/old.blend"; head -c 4096 /dev/zero >>"$d/srv/old.blend"
 cat >"$d/job/run_handler.py" <<'PY'
-import json, os, sys, types, boto3, hashlib
+import json, os, sys, time, types, boto3, hashlib
 from botocore.config import Config
 from botocore.exceptions import ClientError
 events = []   # what VMW's agent would receive: runpod.serverless.progress_update
@@ -197,15 +197,25 @@ def job(blend, walk=True, attempt=7):   # attempt at the job's top level, as Pil
     if attempt: j["attempt"] = attempt; inp["attempt"] = 99   # job["attempt"] must win
     return j
 out = {}
+# streaming: a frame's upload is queued while Blender is still rendering (not after it exits).
+# Timestamps, not stored-file counts: on a fast machine the render can end before an upload completes.
+marks = {"submit": [], "render_end": None}
+_submit, _render = handler.Uploader.submit, handler.render
+def submit_(self, path):
+    if "/frames/" in path: marks["submit"].append(time.monotonic())
+    return _submit(self, path)
+def render_(*a, **k):
+    try: return _render(*a, **k)
+    finally: marks["render_end"] = marks["render_end"] or time.monotonic()
+handler.Uploader.submit, handler.render = submit_, render_
 r = handler.handler(job("scene.blend")); out["ok"] = r
+handler.Uploader.submit, handler.render = _submit, _render
 if r.get("status") == "ok":
     out["checks"] = []
     for f in r["files"]:
         body = admin.get_object(Bucket="cf-working", Key=f["key"])["Body"].read()
         out["checks"].append(hashlib.sha256(body).hexdigest() == f["sha256"] and len(body) == f["bytes"])
-# each frame is stored before the render ends: the last frame's update already counts one stored file
-fin = [e for e in events if e.get("phase") == "render" and e.get("frames_done") == 2]
-out["streamed"] = bool(fin) and fin[0]["files_stored"] >= 1
+out["streamed"] = bool(marks["submit"]) and marks["render_end"] is not None and marks["submit"][0] < marks["render_end"]
 vid = next((f for f in r.get("files", []) if f["name"].endswith(".mp4")), None)
 if vid:
     open("/tmp/v.mp4", "wb").write(admin.get_object(Bucket="cf-working", Key=vid["key"])["Body"].read())
@@ -284,7 +294,7 @@ q() { python3 -c 'import json,sys; r=json.loads(sys.argv[1]); print(eval(sys.arg
     && ok "contract v1: status/output/files/reuse/job_index/reset_ms in every result; a lost GPU says reuse false ($(q 'r["gpu"]["reuse"]["reason"]'))" \
     || bad "contract: $(q 'r["contract"]') gpu $(q 'r["gpu"].get("reuse")') ok $(q 'r["ok"].get("reuse")')"
 [[ "$(q 'r["same_keys"]')" == True ]] && ok "handler: a rerun (attempt 2) writes the same keys" || bad "deterministic keys"
-[[ "$(q 'r["streamed"]')" == True ]] && ok "handler: frame 2 was stored before the render ended" || bad "streaming upload: $(q 'r["streamed"]')"
+[[ "$(q 'r["streamed"]')" == True ]] && ok "handler: frame 2's upload started while Blender was still rendering" || bad "streaming upload: $(q 'r["streamed"]')"
 [[ "$(q 'r["video"]["file"]')" == "{'name': 'walk_0002-0003.mp4', 'video_seconds': 0.2, 'video_frames': 2, 'video_fps': 10.0}" \
    && "$(q 'r["video"]["probe"]["codec_name"] + " " + r["video"]["probe"]["pix_fmt"] + " " + r["video"]["probe"]["nb_frames"] + " " + r["video"]["probe"]["r_frame_rate"]')" == "h264 yuv420p 2 10/1" \
    && "$(q 'r["video"]["faststart"] and r["video"]["persistent"]')" == True ]] \
