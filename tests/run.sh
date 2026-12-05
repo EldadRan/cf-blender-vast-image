@@ -260,6 +260,23 @@ out["contract"] = {k: all(x in res for x in keys) for k, res in (("ok", r), ("re
 out["contract"]["elapsed_everywhere"] = all("elapsed_s" in e and "percent" in e for e in events if e.get("phase") in ("download", "upload", "done"))
 handler.s3_client = real
 out["zstd"] = handler.handler(job("scene_z.blend", walk=False, attempt=8))["status"]
+# Blender killed by a signal mid-render (what an out-of-memory kill looks like): error, reuse false,
+# and the frames stored before the kill are listed. Slow CPU frames, so the kill lands mid-render.
+import threading, signal
+jk = job("scene.blend", walk=False, attempt=1); jk["input"]["output"]["prefix"] = "cf/kill/"
+jk["input"]["spec"] = {"engine": "CYCLES", "device": "CPU", "resolution": [320, 240], "samples": 256, "frame_start": 1, "frame_end": 8,
+                       "output": {"path": "frames/f_####", "format": "PNG"}}
+kres, kinfo = {}, {"killed": False}
+th = threading.Thread(target=lambda: kres.update(handler.handler(jk))); th.start()
+deadline = time.monotonic() + 240
+while th.is_alive() and time.monotonic() < deadline:
+    stored = admin.list_objects_v2(Bucket="cf-working", Prefix="cf/kill/").get("KeyCount", 0)
+    if stored >= 1 and handler._STATE["pgid"]:
+        os.kill(handler._STATE["pgid"], signal.SIGKILL); kinfo["killed"] = True; break   # cfb-render exec'd blender: same pid
+    time.sleep(0.2)
+th.join(timeout=120)
+out["sigkill"] = {"killed": kinfo["killed"], "status": kres.get("status"), "reuse": kres.get("reuse"),
+                  "files": [f["name"] for f in kres.get("files", [])], "error": kres.get("error")}
 out["old"] = handler.handler(job("old.blend", walk=False))
 out["missing"] = handler.handler(job("nope.blend", walk=False))
 os.environ["CFB_MULTIPART_THRESHOLD"] = os.environ["CFB_MULTIPART_PART"] = str(5 * 1024 * 1024)
@@ -293,6 +310,9 @@ q() { python3 -c 'import json,sys; r=json.loads(sys.argv[1]); print(eval(sys.arg
    && "$(q 'r["gpu"]["status"] == "error" and r["gpu"]["reuse"]["ok"] is False')" == True ]] \
     && ok "contract v1: status/output/files/reuse/job_index/reset_ms in every result; a lost GPU says reuse false ($(q 'r["gpu"]["reuse"]["reason"]'))" \
     || bad "contract: $(q 'r["contract"]') gpu $(q 'r["gpu"].get("reuse")') ok $(q 'r["ok"].get("reuse")')"
+[[ "$(q 'r["sigkill"]["killed"] and r["sigkill"]["status"] == "error" and r["sigkill"]["reuse"]["ok"] is False and "signal 9" in r["sigkill"]["reuse"]["reason"] and len(r["sigkill"]["files"]) >= 1')" == True ]] \
+    && ok "Blender killed (-9) mid-render: error, reuse false ($(q 'r["sigkill"]["reuse"]["reason"]')), $(q 'len(r["sigkill"]["files"])') stored frame(s) listed" \
+    || bad "killed mid-render: $(q 'r["sigkill"]')"
 [[ "$(q 'r["same_keys"]')" == True ]] && ok "handler: a rerun (attempt 2) writes the same keys" || bad "deterministic keys"
 [[ "$(q 'r["streamed"]')" == True ]] && ok "handler: frame 2's upload started while Blender was still rendering" || bad "streaming upload: $(q 'r["streamed"]')"
 [[ "$(q 'r["video"]["file"]')" == "{'name': 'walk_0002-0003.mp4', 'video_seconds': 0.2, 'video_frames': 2, 'video_fps': 10.0}" \
