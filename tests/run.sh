@@ -9,10 +9,26 @@ SECRET=cfbSECRET$RANDOM$RANDOM      # stands in for a link signature and the cre
 pass=0 fail=0
 ok()  { echo "PASS  $*"; pass=$((pass+1)); }
 bad() { echo "FAIL  $*"; fail=$((fail+1)); }
-run() { docker run --rm --platform linux/amd64 "$@"; }
+# Light on the machine it runs on: 4 containers in all (worker, s3, boot, job), each capped.
+# The one-shot checks run with docker exec in ONE worker container started through the image's
+# entrypoint, so cfb-entry's dispatch (--blend -> cfb-render, CMD -> exec) is still what runs.
+LIMITS=(--cpus "${CFB_TEST_CPUS:-2}" --memory "${CFB_TEST_MEM:-3g}")
 d=$(mktemp -d); net=cfb-test-net-$$; srv=cfb-test-srv-$$; s3=cfb-test-s3-$$
+# run [-v X]... [--entrypoint E] IMAGE ARGS...: like docker run --rm, but in the worker ($srv).
+# -v is ignored: the worker already mounts $d/job at /job.
+run() {
+    local ep=/opt/cfb/bin/cfb-entry
+    while [[ $# -gt 0 ]]; do
+        case "$1" in -v) shift 2 ;; --entrypoint) ep=$2; shift 2 ;; "$IMG") shift; break ;; *) echo "run: unexpected $1" >&2; return 2 ;; esac
+    done
+    docker exec "$srv" "$ep" "$@"
+}
 cleanup() { docker rm -f -v "$srv" "$s3" cfb-test-boot-$$ cfb-test-job-$$ >/dev/null 2>&1; docker network rm "$net" >/dev/null 2>&1; rm -rf "$d"; }
 trap cleanup EXIT
+mkdir -p "$d/srv" "$d/job"
+docker network create "$net" >/dev/null
+docker run -d --platform linux/amd64 "${LIMITS[@]}" --name "$srv" --network "$net" -v "$d/srv:/srv:ro" -v "$d/job:/job" \
+    "$IMG" sleep infinity >/dev/null || { echo "FAIL  worker container did not start"; exit 1; }
 lock_check() {  # the venv's versions equal requirements-base.lock
     local want have
     want=$(grep -v '^#' requirements-base.lock | grep . | tr 'A-Z' 'a-z' | sort)
@@ -43,11 +59,8 @@ grep -q 'PASS: Cycles CPU' <<<"$out" && grep -q '"video_bytes": [1-9]' <<<"$out"
 out=$(run "$IMG" cfb-selftest --size 32 --samples 2 --video-frames 4 2>&1); rc=$?
 [[ $rc -ne 0 ]] && grep -q 'FAIL' <<<"$out" && ok "selftest fails without GPU" || bad "selftest without GPU should fail (rc $rc)"
 
-docker network create "$net" >/dev/null
-mkdir -p "$d/srv" "$d/job"
-docker run -d --platform linux/amd64 --name "$srv" --network "$net" -v "$d/srv:/srv:ro" --entrypoint python3 "$IMG" \
-    -m http.server 8000 --directory /srv >/dev/null
-docker run -d --name "$s3" --network "$net" motoserver/moto:latest >/dev/null
+docker exec -d "$srv" python3 -m http.server 8000 --directory /srv
+docker run -d --memory 512m --name "$s3" --network "$net" motoserver/moto:latest >/dev/null
 
 echo "== Vast boot (no command): minimal services, PROVISIONING_SCRIPT can import the handler"
 cat >"$d/srv/provision.sh" <<'SH'
@@ -57,7 +70,7 @@ python3 -c 'import handler, requests, boto3, zstandard; print("handler-importabl
 SH
 c=cfb-test-boot-$$
 PC='localhost:1111:11111:/:Instance Portal|localhost:8080:18080:/:Jupyter|localhost:8384:18384:/:Syncthing|localhost:6006:16006:/:Tensorboard'
-docker run -d --platform linux/amd64 --name "$c" --network "$net" -e CFB_MINIMAL_SERVICES=1 -e PORTAL_CONFIG="$PC" \
+docker run -d --platform linux/amd64 "${LIMITS[@]}" --name "$c" --network "$net" -e CFB_MINIMAL_SERVICES=1 -e PORTAL_CONFIG="$PC" \
     -e VAST_TCP_PORT_8080=8080 -e PROVISIONING_SCRIPT="http://$srv:8000/provision.sh" "$IMG" >/dev/null
 for _ in $(seq 1 60); do docker exec "$c" test -f /tmp/provisioned 2>/dev/null && break; sleep 2; done
 grep -q handler-importable <<<"$(docker exec "$c" cat /tmp/provisioned 2>&1)" && ok "boot ran PROVISIONING_SCRIPT; its python3 imports the handler" \
@@ -253,7 +266,7 @@ print("HANDLER-RESULT " + json.dumps(out))
 PY
 printf '{"endpoint": "http://%s:5000", "srv": "http://%s:8000", "secret": "%s"}' "$s3" "$srv" "$SECRET" >"$d/job/cfg.json"
 c=cfb-test-job-$$
-docker run --platform linux/amd64 --name "$c" --network "$net" -e CFB_HANDLER_ALLOW_HTTP=1 -e PILOT_TOKEN="PT$SECRET" \
+docker run --platform linux/amd64 "${LIMITS[@]}" --name "$c" --network "$net" -e CFB_HANDLER_ALLOW_HTTP=1 -e PILOT_TOKEN="PT$SECRET" \
     -v "$d/job/run_handler.py:/opt/run_handler.py:ro" -v "$d/job/cfg.json:/job/cfg.json:ro" \
     --entrypoint python3 "$IMG" /opt/run_handler.py >"$d/logh" 2>&1; rc=$?
 res=$(sed -n 's/^HANDLER-RESULT //p' "$d/logh")
@@ -295,7 +308,14 @@ q() { python3 -c 'import json,sys; r=json.loads(sys.argv[1]); print(eval(sys.arg
 # grep -c reads to the end: with -q an early match would SIGPIPE the producer and pipefail would hide it
 n_out=$( { cat "$d/logh"; docker logs "$c" 2>&1; } | grep -ac "$SECRET")
 [[ "$n_out" == 0 ]] && ok "no link signature or credential in the output" || bad "a secret is in the handler's output ($n_out lines)"
-n_disk=$(docker export "$c" | tar -xOf - --exclude='opt/run_handler.py' --exclude='job/*' 2>/dev/null | grep -ac "$SECRET")
+# only what the job changed (docker diff), not the whole 3 GB filesystem: copy each changed leaf path
+changed=$(docker diff "$c" | awk '$1 != "D" {print $2}' | grep -vE '^/(job|opt/run_handler\.py)(/|$)' | sort)
+n_disk=0
+while IFS= read -r p; do
+    [[ -n "$p" ]] || continue
+    grep -qF -- "$p/" <<<"$changed" && continue   # a directory with changed entries: they are listed too
+    n=$(docker cp "$c:$p" - 2>/dev/null | grep -ac "$SECRET"); n_disk=$((n_disk + ${n:-0}))
+done <<<"$changed"
 [[ "$n_disk" == 0 ]] && ok "no link signature or credential on the container's disk" || bad "a secret is on the container's disk ($n_disk matches)"
 docker rm -f -v "$c" >/dev/null
 
